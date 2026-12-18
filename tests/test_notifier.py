@@ -32,7 +32,8 @@ def test_format_price_message_includes_all_fields():
     assert "예시단지A 84㎡" in msg
     assert "19억 8,000" in msg
     assert "15층" in msg
-    assert "2026-04-28" in msg
+    assert "계약 2026-04-28" in msg
+    assert "신고" not in msg
     assert "12억 5,000" in msg
     assert "전세가율" in msg
     assert "63" in msg
@@ -101,6 +102,7 @@ def test_format_summary_message_zero_alerts():
         jeonse_alerts_sent=0,
     )
     assert isinstance(msg, str) and len(msg) > 0
+    assert "특이사항 없음" in msg
 
 
 @patch("lib.notifier.requests.post")
@@ -124,3 +126,93 @@ def test_send_telegram_failure_raises(mock_post):
 
     with pytest.raises(RuntimeError, match="텔레그램"):
         send_telegram(token="X", chat_id="1", text="hi")
+
+
+# ── 관심단지 새 거래: 급매 메시지·요약 섹션 ──────────────────────────────
+
+from lib.triggers import WatchedDeal
+from lib.notifier import format_geupmae_message, format_watched_section
+
+
+def _wd(name="단지A", size="84", area=84.8, price=100000, floor=10, date="2026-12-05",
+        label="avg", dev=0.0, ref=100000, n=5, window=180, gap=None, last="2026-11-01",
+        dealing="중개거래", failed=False, id="s1"):
+    return WatchedDeal(
+        rule={"id": "r", "display_name": name, "size_label": size},
+        record={"id": id, "size_label": size, "area": area, "price_만원": price, "floor": floor,
+                "deal_date": date, "dealing_type": dealing},
+        ref_price=ref, ref_n=n, ref_window=window, dev_pct=dev, gap_days=gap, last_deal_date=last,
+        normal=floor >= 3 and dealing == "중개거래", label=label,
+        dedup_key=f"geupmae:{id}", ref_failed=failed)
+
+
+def _summary(**kw):
+    base = dict(run_started_at="2026-12-19 18:00 KST", months=2, districts=9, sales_total=10,
+                sales_new=1, rents_total=10, rents_new=1, rules_active=18,
+                price_alerts_sent=0, jeonse_alerts_sent=0)
+    return format_summary_message(**(base | kw))
+
+
+def test_format_geupmae_message():
+    d = _wd(name="광장 극동 2차", price=201000, floor=8, date="2026-08-11", label="geupmae",
+            dev=-18.8, ref=247500, n=6, window=180)
+    msg = format_geupmae_message(d)
+    assert "🔴 급매 조사 신호 · 광장 극동 2차 84㎡" in msg
+    assert "20.1억 (8층, 계약 2026-08-11) · 자기 180일 시세 24.75억 대비 -18.8% (표본 6)" in msg
+    assert "매수 신호 아님 — 왜 이 단지만 싼지 확인할 것" in msg
+
+
+def test_watched_section_lines_and_order():
+    avg = _wd(name="잠실엘스", price=334000, floor=15, date="2026-12-05", dev=1.0, id="a")
+    noref = _wd(name="광장 극동 1차", price=275000, floor=7, date="2026-11-28", label="noref",
+                dev=None, ref=None, n=1, window=None, gap=162, last="2026-06-19", id="b")
+    geup = _wd(name="광장 극동 2차", price=227500, dev=-9.0, label="geupmae", id="c")
+
+    lines = format_watched_section([avg, noref, geup]).split("\n")
+
+    assert lines[0] == "🏠 관심단지 새 거래 3건"
+    assert lines[1].startswith("🔴 광장 극동 2차 84  22.75억 (-9.0%)")
+    assert lines[2] == "⚪ 잠실엘스 84  33.4억 (+1.0%) · 계약 12/05 · 15층"
+    assert lines[3] == "⬜ 광장 극동 1차 84  27.5억 · 계약 11/28 · 7층 · 162일 만의 거래"
+
+
+def test_watched_section_high_emoji():
+    assert format_watched_section([_wd(label="high", dev=3.5)]).split("\n")[1].startswith("🔵")
+
+
+def test_watched_section_tags():
+    def line(d):
+        return format_watched_section([d]).split("\n")[1]
+
+    assert line(_wd(floor=2)).endswith("· 2층 · 저층")
+    assert line(_wd(dealing="직거래")).endswith("· 직거래")
+    failed = line(_wd(label="noref", dev=None, ref=None, failed=True, last=None))
+    assert failed.endswith("· 기준 조회 실패") and "직전 거래 없음" not in failed
+    assert line(_wd(last=None)).endswith("· 직전 거래 없음")
+    assert line(_wd(gap=30)).endswith("· 10층")
+
+
+def test_watched_section_other_area_label():
+    assert "단지A 136  " in format_watched_section([_wd(size="other", area=136.4)])
+
+
+def test_watched_section_caps_at_15():
+    deals = [_wd(name=f"단지{i:02d}", dev=float(i), id=f"s{i}") for i in range(20)]
+    section = format_watched_section(deals)
+    lines = section.split("\n")
+    assert len(lines) == 1 + 15 + 1
+    assert lines[-1] == "… 외 5건"
+    assert len(_summary(watched_section=section)) < 4096
+
+
+def test_watched_section_empty():
+    assert format_watched_section([]) == ""
+
+
+def test_summary_includes_geupmae_and_section():
+    section = "🏠 관심단지 새 거래 1건\n⚪ 단지A 84  10억 (+0.0%) · 계약 12/05 · 10층"
+    msg = _summary(geupmae_alerts_sent=1, watched_section=section)
+    assert "급매  1건" in msg
+    assert section in msg
+    assert "특이사항 없음" not in msg
+    assert "특이사항 없음" not in _summary(watched_section=section)

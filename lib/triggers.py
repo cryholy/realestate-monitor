@@ -1,8 +1,18 @@
-"""edge 트리거 판정 — 가격 임계값 + 전세가율 임계값."""
+"""edge 트리거 판정 — 가격 임계값 + 전세가율 임계값 + 관심단지 새 거래(급매)."""
+import logging
 from dataclasses import dataclass
+from datetime import date
 from typing import Callable
 
 from lib.matcher import match_alert_rules
+
+logger = logging.getLogger(__name__)
+
+# 급매선은 rem-trend·2026-07 backtest와 같은 −8%. 정수 비교로 경계(정확히 −8%)를 포함한다.
+GEUPMAE_PCT = 92
+HIGH_PCT = 103
+MIN_REF_SAMPLES = 3
+GAP_DAYS = 90
 
 
 @dataclass
@@ -118,3 +128,89 @@ def evaluate_jeonse_ratio(
         ))
 
     return candidates
+
+
+@dataclass
+class WatchedDeal:
+    rule: dict
+    record: dict
+    ref_price: int | None
+    ref_n: int
+    ref_window: int | None   # 180 | 365 | None
+    dev_pct: float | None    # 표시용(소수 1자리). 판정은 정수 비교로 따로 한다
+    gap_days: int | None
+    last_deal_date: str | None
+    normal: bool             # 3층 이상 + 중개거래
+    label: str               # 'geupmae' | 'high' | 'avg' | 'noref'
+    dedup_key: str           # 'geupmae:<record.id>'
+    ref_failed: bool = False
+    alert_type: str = "geupmae"
+
+
+def pick_reference(stats: dict) -> tuple[int | None, int, int | None]:
+    """(기준가, 표본, 창일수). 180일 표본이 모자라면 365일로 넓히고, 그래도 모자라면 기준 없음."""
+    n_180 = stats.get("n_180") or 0
+    if n_180 >= MIN_REF_SAMPLES:
+        return stats["med_180"], n_180, 180
+    n_365 = stats.get("n_365") or 0
+    if n_365 >= MIN_REF_SAMPLES:
+        return stats["med_365"], n_365, 365
+    return None, n_365, None
+
+
+def evaluate_watched_deals(
+    new_sale_records: list[dict],
+    rules: list[dict],
+    reference_fn: Callable,
+) -> list[WatchedDeal]:
+    """신규 매매 중 관심단지 거래를 자기 시세와 비교해 라벨을 붙인다.
+
+    거래당 첫 매칭 룰 1개만 쓴다(한 거래 = 요약 한 줄·급매 1통).
+    저층·직거래는 기준가 오염 거래라 편차만 보여 주고 급매·고가 라벨은 붙이지 않는다.
+    """
+    deals: list[WatchedDeal] = []
+    for record in new_sale_records:
+        if record.get("price_만원", 0) <= 0 or record.get("cancel_type") == "O":
+            continue
+        if not record.get("deal_date") or record.get("area") is None:
+            continue
+        matched = match_alert_rules(record, rules)
+        if not matched:
+            continue
+
+        ref_failed = False
+        try:
+            stats = reference_fn(apt_seq=record["apt_seq"], size_label=record["size_label"],
+                                 area=record["area"], before=record["deal_date"])
+        except Exception as e:
+            # 신규 거래는 다음 실행에 다시 '신규'로 오지 않으므로 기준만 비우고 줄은 남긴다.
+            logger.warning("기준 시세 조회 실패 apt_seq=%s id=%s: %s", record["apt_seq"], record.get("id"), e)
+            stats, ref_failed = {}, True
+
+        ref, n, window = pick_reference(stats)
+        price = record["price_만원"]
+        normal = (record.get("floor") or 0) >= 3 and record.get("dealing_type") == "중개거래"
+        last = str(stats["last_deal_date"]) if stats.get("last_deal_date") else None
+        gap = (date.fromisoformat(record["deal_date"]) - date.fromisoformat(last)).days if last else None
+
+        if ref is None:
+            label = "noref"
+        elif not normal:
+            label = "avg"
+        elif price * 100 <= ref * GEUPMAE_PCT:
+            label = "geupmae"
+        elif price * 100 >= ref * HIGH_PCT:
+            label = "high"
+        else:
+            label = "avg"
+
+        deals.append(WatchedDeal(
+            rule=matched[0], record=record,
+            ref_price=ref, ref_n=n, ref_window=window,
+            dev_pct=round((price - ref) / ref * 100, 1) if ref else None,
+            gap_days=gap, last_deal_date=last,
+            normal=normal, label=label,
+            dedup_key=f"geupmae:{record['id']}",
+            ref_failed=ref_failed,
+        ))
+    return deals

@@ -1,6 +1,8 @@
 """텔레그램 알림 + 메시지 포맷."""
 import requests
 
+from lib.triggers import GAP_DAYS, WatchedDeal
+
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 
 
@@ -30,7 +32,7 @@ def format_price_message(
     head = (
         f"🏠 매매가 임계값 도달 ({rule['display_name']} {rule['size_label']}㎡)\n\n"
         f"💰 매매가  {format_won(record['price_만원'])} "
-        f"({record.get('floor')}층, {record['deal_date']} 신고)"
+        f"({record.get('floor')}층, 계약 {record['deal_date']})"
     )
     if record.get("dealing_type"):
         head += f" · {record['dealing_type']}"
@@ -76,6 +78,63 @@ def format_jeonse_message(
     )
 
 
+_LABEL_EMOJI = {"geupmae": "🔴", "high": "🔵", "avg": "⚪", "noref": "⬜"}
+
+
+def _eok(만원: int) -> str:
+    """201000 → '20.1억', 247500 → '24.75억', 310000 → '31억'."""
+    return f"{만원 / 10000:.2f}".rstrip("0").rstrip(".") + "억"
+
+
+def _area_label(deal: WatchedDeal) -> str:
+    size = deal.record.get("size_label")
+    return size if size in ("59", "84") else f"{round(deal.record['area'])}"
+
+
+def format_geupmae_message(deal: WatchedDeal) -> str:
+    """급매(자기 시세 −8% 이하) 조사 신호 메시지."""
+    r = deal.record
+    return (
+        f"🔴 급매 조사 신호 · {deal.rule['display_name']} {_area_label(deal)}㎡\n"
+        f"{_eok(r['price_만원'])} ({r.get('floor')}층, 계약 {r['deal_date']}) · "
+        f"자기 {deal.ref_window}일 시세 {_eok(deal.ref_price)} 대비 {deal.dev_pct:+.1f}% (표본 {deal.ref_n})\n"
+        "매수 신호 아님 — 왜 이 단지만 싼지 확인할 것"
+    )
+
+
+def _watched_line(deal: WatchedDeal) -> str:
+    r = deal.record
+    head = f"{_LABEL_EMOJI[deal.label]} {deal.rule['display_name']} {_area_label(deal)}  {_eok(r['price_만원'])}"
+    if deal.dev_pct is not None:
+        head += f" ({deal.dev_pct:+.1f}%)"
+    parts = [head, f"계약 {r['deal_date'][5:].replace('-', '/')}", f"{r.get('floor')}층"]
+    if r.get("floor") is not None and r["floor"] <= 2:
+        parts.append("저층")
+    if r.get("dealing_type") == "직거래":
+        parts.append("직거래")
+    if deal.ref_failed:
+        parts.append("기준 조회 실패")
+    elif deal.last_deal_date is None:
+        parts.append("직전 거래 없음")
+    elif deal.gap_days is not None and deal.gap_days >= GAP_DAYS:
+        parts.append(f"{deal.gap_days}일 만의 거래")
+    return " · ".join(parts)
+
+
+def format_watched_section(deals: list[WatchedDeal], *, max_lines: int = 15) -> str:
+    """일일 요약 끝에 붙일 관심단지 새 거래 섹션. 0건이면 빈 문자열.
+
+    max_lines는 밀린 신고가 한꺼번에 들어오는 날 텔레그램 4,096자 한도를 넘지 않게 하는 상한.
+    """
+    if not deals:
+        return ""
+    ordered = sorted(deals, key=lambda d: (d.dev_pct is None, d.dev_pct or 0))
+    lines = [f"🏠 관심단지 새 거래 {len(deals)}건"] + [_watched_line(d) for d in ordered[:max_lines]]
+    if len(ordered) > max_lines:
+        lines.append(f"… 외 {len(ordered) - max_lines}건")
+    return "\n".join(lines)
+
+
 def format_summary_message(
     *,
     run_started_at: str,
@@ -88,6 +147,8 @@ def format_summary_message(
     rules_active: int,
     price_alerts_sent: int,
     jeonse_alerts_sent: int,
+    geupmae_alerts_sent: int = 0,
+    watched_section: str = "",
 ) -> str:
     """배치 실행 결과 요약 메시지.
 
@@ -105,11 +166,13 @@ def format_summary_message(
         rules_active: 활성 알림 룰 수
         price_alerts_sent: 매매가 임계값 알림 발송 건수
         jeonse_alerts_sent: 전세가율 알림 발송 건수
+        geupmae_alerts_sent: 급매(자기 시세 −8% 이하) 알림 발송 건수
+        watched_section: format_watched_section 결과. 비어 있지 않으면 끝에 붙인다
 
     Returns:
         텔레그램에 그대로 보낼 수 있는 단일 문자열.
     """
-    total_alerts = price_alerts_sent + jeonse_alerts_sent
+    total_alerts = price_alerts_sent + jeonse_alerts_sent + geupmae_alerts_sent
     lines = [
         "📋 일일 모니터링 보고",
         f"실행 {run_started_at}",
@@ -122,10 +185,14 @@ def format_summary_message(
         f"🔔 알림 룰 {rules_active}개 활성",
         f"   • 매매가 임계값  {price_alerts_sent}건 발송",
         f"   • 전세가율 임계값  {jeonse_alerts_sent}건 발송",
+        f"   • 급매  {geupmae_alerts_sent}건 발송",
     ]
-    if total_alerts == 0:
+    if total_alerts == 0 and not watched_section:
         lines.append("")
         lines.append("✅ 특이사항 없음")
+    if watched_section:
+        lines.append("")
+        lines.append(watched_section)
     return "\n".join(lines)
 
 

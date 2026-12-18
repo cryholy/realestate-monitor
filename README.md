@@ -1,6 +1,6 @@
 # realestate_monitor
 
-서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동) 아파트 매매·전월세 거래를 매일 Supabase에 누적하고, 관심 매물의 가격·전세가율 임계값 도달 시 텔레그램으로 알림을 보낸다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
+서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동) 아파트 매매·전월세 거래를 매일 Supabase에 누적하고, 관심단지 거래를 텔레그램으로 알린다 — 자기 시세 대비 −8% 이하 정상매물은 급매 조사 신호로 따로 보내고, 관심단지 새 거래는 매일 요약 끝에 한 줄씩 붙인다(설계: `docs/2026-12-19-watchlist-alert-design.md`). 룰별 가격선(`max_price_만원`)·전세가율 임계값 알림도 남아 있다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
 
 ## 인프라
 
@@ -38,6 +38,7 @@ Studio → SQL Editor에서 **반드시 아래 순서대로** 실행 (006은 004
 - `sql/005_security_phase_a.sql` — search_path 하드닝 + MV API 노출 차단(REVOKE)
 - `sql/006_security_phase_b_rls.sql` — 전 테이블 RLS 활성화 + service_role 정책
 - `sql/007_cancel_filter_and_any_size.sql` — 매매 median RPC/MV를 취소거래 제외 + `size_label='any'` 지원으로 대체 (005의 search_path·REVOKE, 004의 sgg_name을 재명시해 유지)
+- `sql/008_watch_reference.sql` — 관심단지 급매 알림·일일 요약용 기준 통계 RPC `watch_reference` (없으면 모든 관심단지 거래가 `기준 조회 실패`로 나오고 급매 알림이 울리지 않음)
 
 또는 Supabase MCP 자동 적용.
 
@@ -63,9 +64,10 @@ python3.11 scripts/backfill.py --months 12
 SELECT * FROM v_complexes
 WHERE apt_name LIKE '%예시단지A%' AND sgg_cd = '11710';
 
--- alert_rules INSERT
+-- alert_rules INSERT — max_price_만원은 선택(NULL이면 가격선 알림 없이 급매·요약만).
+-- 같은 단지 평형별 룰은 display_name을 같게 둔다(rem-trend가 apt_seq·display_name으로 묶어, 다르면 같은 단지가 두 줄로 나옴).
 INSERT INTO alert_rules (apt_seq, display_name, size_label, max_price_만원, min_jeonse_ratio)
-VALUES ('11000-0001', '예시단지A', '84', 200000, 0.65);
+VALUES ('11000-0001', '예시단지A', '84', NULL, 0.65);
 
 -- 검증
 SELECT * FROM v_alert_rules_check;

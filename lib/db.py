@@ -113,3 +113,20 @@ def query_median_jeonse_deposit(client: Client, *, apt_seq: str, size_label: str
         return (None, 0)
     row = resp.data[0] if isinstance(resp.data, list) else resp.data
     return (row.get("median_deposit"), row.get("sample_count", 0))
+
+
+def query_watch_reference(client: Client, *, apt_seq: str, size_label: str, area: float, before: str) -> dict:
+    """관심단지 거래 1건의 기준 통계 (RPC watch_reference).
+
+    같은 단지·같은 평형(59·84는 라벨, mid·other는 라벨+반올림 면적)의 before 직전
+    180·365일 정상매물 중위·표본과 직전 거래일(취소 제외)을 돌려준다. 행이 없으면 중위 None·표본 0.
+    """
+    resp = client.rpc("watch_reference", {
+        "p_apt_seq": apt_seq,
+        "p_size_label": size_label,
+        "p_area": area,
+        "p_before": before,
+    }).execute()
+    if not resp.data:
+        return {"med_180": None, "n_180": 0, "med_365": None, "n_365": 0, "last_deal_date": None}
+    return resp.data[0] if isinstance(resp.data, list) else resp.data

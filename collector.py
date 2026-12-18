@@ -26,16 +26,21 @@ from lib.db import (
     mark_alert_sent,
     query_median_sale_price,
     query_median_jeonse_deposit,
+    query_watch_reference,
 )
 from lib.notifier import (
     format_price_message,
     format_jeonse_message,
+    format_geupmae_message,
+    format_watched_section,
     format_summary_message,
     send_telegram,
 )
 from lib.triggers import (
     evaluate_price_threshold,
     evaluate_jeonse_ratio,
+    evaluate_watched_deals,
+    WatchedDeal,
 )
 
 KST = timezone(timedelta(hours=9))
@@ -178,6 +183,8 @@ def find_new_records(client, table: str, candidate_records: list[dict]) -> list[
     """
     if not candidate_records:
         return []
+    # 응답 하나에 같은 id가 두 번 올 수 있다 — upsert_records와 같은 '마지막 것 유지'로 맞춰 알림 중복을 막는다.
+    candidate_records = list({r["id"]: r for r in candidate_records}.values())
 
     ids = [r["id"] for r in candidate_records]
     BATCH = 100
@@ -237,6 +244,46 @@ def process_price_alerts(
             sent_count += 1
         except Exception as e:
             logger.error("price 알림 발송 실패 (재시도는 다음 cron): %s", e)
+
+    return sent_count
+
+
+def process_geupmae_alerts(
+    client,
+    bot_token: str,
+    chat_id: str,
+    deals: list[WatchedDeal],
+    dry_run: bool,
+) -> int:
+    """관심단지 새 거래 중 급매(자기 시세 −8% 이하) → dedup → 발송."""
+    candidates = [d for d in deals if d.label == "geupmae"]
+    if not candidates:
+        return 0
+
+    cand_dicts = [{"rule_id": d.rule["id"], "dedup_key": d.dedup_key} for d in candidates]
+    new_keys = {(c["rule_id"], c["dedup_key"]) for c in dedup_check(client, cand_dicts)}
+
+    sent_count = 0
+    for d in candidates:
+        if (d.rule["id"], d.dedup_key) not in new_keys:
+            continue
+
+        msg = format_geupmae_message(d)
+        logger.info(
+            "[CANDIDATE] type=geupmae rule_id=%s apt_seq=%s deal_date=%s price=%s ref=%s",
+            d.rule["id"], d.record["apt_seq"],
+            d.record["deal_date"], d.record["price_만원"], d.ref_price)
+
+        if dry_run:
+            logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
+            continue
+
+        try:
+            send_telegram(token=bot_token, chat_id=chat_id, text=msg)
+            mark_alert_sent(client, rule_id=d.rule["id"], dedup_key=d.dedup_key, alert_type=d.alert_type)
+            sent_count += 1
+        except Exception as e:
+            logger.error("급매 알림 발송 실패: %s", e)
 
     return sent_count
 
@@ -375,9 +422,12 @@ def main() -> int:
     logger.info("활성 알림 룰: %d개", len(rules))
 
     price_sent = process_price_alerts(client, bot_token, chat_id, new_sales, rules, args.dry_run)
+    deals = evaluate_watched_deals(new_sales, rules, partial(query_watch_reference, client))
+    geupmae_sent = process_geupmae_alerts(client, bot_token, chat_id, deals, args.dry_run)
     jeonse_sent = process_jeonse_alerts(client, bot_token, chat_id, rules, today_iso, args.dry_run)
 
-    logger.info("발송 완료: price %d건, jeonse %d건", price_sent, jeonse_sent)
+    logger.info("발송 완료: price %d건, 급매 %d건, jeonse %d건 (관심단지 새 거래 %d건)",
+                price_sent, geupmae_sent, jeonse_sent, len(deals))
 
     summary = format_summary_message(
         run_started_at=run_started_at,
@@ -390,6 +440,8 @@ def main() -> int:
         rules_active=len(rules),
         price_alerts_sent=price_sent,
         jeonse_alerts_sent=jeonse_sent,
+        geupmae_alerts_sent=geupmae_sent,
+        watched_section=format_watched_section(deals),
     )
     if aborted:
         summary = ("⚠️ 수집 실패 — 일부 구만 수집 (조기 종료)\n"

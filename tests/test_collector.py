@@ -125,3 +125,106 @@ def test_log_egress_ip_logs_the_ip(monkeypatch, caplog):
         collector.log_egress_ip()
 
     assert "20.1.2.3" in caplog.text
+
+
+# ── 급매 알림 발송 (dedup → 발송 → 기록) ─────────────────────────────────
+
+def _geup_deals():
+    from lib.triggers import WatchedDeal
+
+    def wd(id, label):
+        return WatchedDeal(
+            rule={"id": "r84", "display_name": "단지A", "size_label": "84"},
+            record={"id": id, "apt_seq": "A", "size_label": "84", "area": 84.8, "price_만원": 90000, "floor": 10,
+                    "deal_date": "2026-12-01", "dealing_type": "중개거래"},
+            ref_price=100000, ref_n=5, ref_window=180, dev_pct=-10.0, gap_days=None,
+            last_deal_date="2026-11-01", normal=True, label=label, dedup_key=f"geupmae:{id}")
+    return [wd("g1", "geupmae"), wd("a1", "avg")]
+
+
+def _patch_io(monkeypatch, *, existing=()):
+    import collector
+    sent, marked = [], []
+    monkeypatch.setattr(collector, "dedup_check",
+                        lambda client, cands: [c for c in cands if c["dedup_key"] not in existing])
+    monkeypatch.setattr(collector, "send_telegram", lambda **kw: sent.append(kw["text"]))
+    monkeypatch.setattr(collector, "mark_alert_sent", lambda client, **kw: marked.append(kw))
+    return collector, sent, marked
+
+
+def test_geupmae_alerts_sends_only_geupmae(monkeypatch):
+    collector, sent, marked = _patch_io(monkeypatch)
+
+    n = collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False)
+
+    assert n == 1 and len(sent) == 1
+    assert "급매 조사 신호" in sent[0]
+    assert marked == [{"rule_id": "r84", "dedup_key": "geupmae:g1", "alert_type": "geupmae"}]
+
+
+def test_geupmae_alerts_respects_dedup(monkeypatch):
+    collector, sent, marked = _patch_io(monkeypatch, existing={"geupmae:g1"})
+
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == 0
+    assert sent == [] and marked == []
+
+
+def test_geupmae_alerts_dry_run_sends_nothing(monkeypatch):
+    collector, sent, marked = _patch_io(monkeypatch)
+
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=True) == 0
+    assert sent == [] and marked == []
+
+
+def test_find_new_records_collapses_duplicate_ids_keeping_last():
+    # API 응답 하나에 같은 id가 두 번 오면 upsert처럼 마지막 것만 남겨야 급매·요약이 두 번 나가지 않는다.
+    from unittest.mock import MagicMock
+    from collector import find_new_records
+
+    client = MagicMock()
+    client.table.return_value.select.return_value.in_.return_value.execute.return_value.data = []
+    recs = [{"id": "x", "cancel_type": None}, {"id": "x", "cancel_type": "O"}, {"id": "y"}]
+
+    new = find_new_records(client, "sale_records", recs)
+
+    assert [r["id"] for r in new] == ["x", "y"]
+    assert new[0]["cancel_type"] == "O"
+
+
+def test_main_wires_watchlist_into_alerts_and_summary(monkeypatch):
+    # main()의 연결부는 단위 테스트가 닿지 않아, 입출력만 바꿔 한 번 끝까지 돌린다.
+    import sys
+    import collector
+
+    rec = {"id": "g1", "apt_seq": "A", "size_label": "84", "area": 84.8, "price_만원": 90000,
+           "deal_date": "2026-12-01", "floor": 10, "dealing_type": "중개거래", "cancel_type": None}
+    rule = {"id": "r84", "apt_seq": "A", "size_label": "84", "enabled": True,
+            "display_name": "단지A", "max_price_만원": None, "min_jeonse_ratio": None}
+    for k in ("MOLIT_SERVICE_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+              "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
+        monkeypatch.setenv(k, "x")
+    sent = []
+
+    def fake_collect(service_key, months, *, persist):
+        persist("sale_records", [rec])
+        return [rec], [], False
+
+    monkeypatch.setattr(sys, "argv", ["collector.py"])
+    monkeypatch.setattr(collector, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(collector, "log_egress_ip", lambda: None)
+    monkeypatch.setattr(collector, "get_client", lambda url, key: object())
+    monkeypatch.setattr(collector, "collect_records", fake_collect)
+    monkeypatch.setattr(collector, "find_new_records", lambda client, table, recs: recs)
+    monkeypatch.setattr(collector, "upsert_records", lambda client, table, recs: None)
+    monkeypatch.setattr(collector, "load_alert_rules", lambda client: [rule])
+    monkeypatch.setattr(collector, "query_watch_reference", lambda client, **kw: {
+        "med_180": 100000, "n_180": 5, "med_365": 100000, "n_365": 9, "last_deal_date": "2026-11-01"})
+    monkeypatch.setattr(collector, "dedup_check", lambda client, cands: cands)
+    monkeypatch.setattr(collector, "mark_alert_sent", lambda client, **kw: None)
+    monkeypatch.setattr(collector, "refresh_materialized_views", lambda client: None)
+    monkeypatch.setattr(collector, "send_telegram", lambda **kw: sent.append(kw["text"]))
+
+    assert collector.main() == 0
+    assert any("급매 조사 신호 · 단지A 84㎡" in t for t in sent)
+    assert "🏠 관심단지 새 거래 1건" in sent[-1]
+    assert "급매  1건" in sent[-1]

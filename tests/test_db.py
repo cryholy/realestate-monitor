@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from lib.db import upsert_records, load_alert_rules, dedup_check, mark_alert_sent
+from lib.db import upsert_records, load_alert_rules, dedup_check, mark_alert_sent, query_watch_reference
 
 
 @pytest.fixture
@@ -93,3 +93,25 @@ def test_mark_alert_sent_inserts_row(mock_supabase):
     assert payload["rule_id"] == "r1"
     assert payload["dedup_key"] == "sale:xyz"
     assert payload["alert_type"] == "price_threshold"
+
+
+def test_query_watch_reference_calls_rpc(mock_supabase):
+    row = {"med_180": 247500, "n_180": 6, "med_365": 250000, "n_365": 13, "last_deal_date": "2026-07-20"}
+    mock_supabase.rpc.return_value.execute.return_value.data = [row]
+
+    result = query_watch_reference(mock_supabase, apt_seq="A", size_label="84", area=84.8, before="2026-12-01")
+
+    mock_supabase.rpc.assert_called_once_with(
+        "watch_reference",
+        {"p_apt_seq": "A", "p_size_label": "84", "p_area": 84.8, "p_before": "2026-12-01"})
+    assert result == row
+
+
+def test_query_watch_reference_empty(mock_supabase):
+    mock_supabase.rpc.return_value.execute.return_value.data = []
+
+    result = query_watch_reference(mock_supabase, apt_seq="A", size_label="84", area=84.8, before="2026-12-01")
+
+    assert result["n_180"] == 0 and result["n_365"] == 0
+    assert result["med_180"] is None and result["med_365"] is None
+    assert result["last_deal_date"] is None
