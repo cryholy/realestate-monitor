@@ -224,3 +224,19 @@ def test_missing_date_or_area_skipped():
     deals = evaluate_watched_deals(
         [_deal(id="d", deal_date=None), _deal(id="a", area=None)], [RULE84], _ref())
     assert deals == []
+
+
+def test_rule_choice_independent_of_rule_order():
+    # load_alert_rules는 순서를 보장하지 않는다 — 재평가 때 다른 룰을 고르면 dedup 키가 달라져 급매가 두 번 나간다.
+    rule_any = RULE84 | {"id": "rany", "size_label": "any"}
+    deals = evaluate_watched_deals([_deal()], [rule_any, RULE84], _ref())
+    assert deals[0].rule["id"] == "r84"
+
+
+def test_dev_pct_display_never_crosses_label_threshold():
+    labels = {p: evaluate_watched_deals([_deal(price_만원=p)], [RULE84], _ref())[0]
+              for p in (92001, 91999, 102999, 103000)}
+    assert (labels[92001].label, labels[92001].dev_pct) == ("avg", -7.9)
+    assert (labels[91999].label, labels[91999].dev_pct) == ("geupmae", -8.0)
+    assert (labels[102999].label, labels[102999].dev_pct) == ("avg", 2.9)
+    assert (labels[103000].label, labels[103000].dev_pct) == ("high", 3.0)

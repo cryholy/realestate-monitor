@@ -1,4 +1,6 @@
 """텔레그램 알림 + 메시지 포맷."""
+from decimal import ROUND_HALF_UP, Decimal
+
 import requests
 
 from lib.triggers import GAP_DAYS, WatchedDeal
@@ -21,6 +23,10 @@ def format_won(만원: int) -> str:
     return f"{sign}{억}억 {rest:,}"
 
 
+def _floor(floor) -> str:
+    return f"{floor}층" if floor is not None else "층 미상"
+
+
 def format_price_message(
     rule: dict,
     record: dict,
@@ -32,7 +38,7 @@ def format_price_message(
     head = (
         f"🏠 매매가 임계값 도달 ({rule['display_name']} {rule['size_label']}㎡)\n\n"
         f"💰 매매가  {format_won(record['price_만원'])} "
-        f"({record.get('floor')}층, 계약 {record['deal_date']})"
+        f"({_floor(record.get('floor'))}, 계약 {record['deal_date']})"
     )
     if record.get("dealing_type"):
         head += f" · {record['dealing_type']}"
@@ -88,7 +94,11 @@ def _eok(만원: int) -> str:
 
 def _area_label(deal: WatchedDeal) -> str:
     size = deal.record.get("size_label")
-    return size if size in ("59", "84") else f"{round(deal.record['area'])}"
+    if size in ("59", "84"):
+        return size
+    # SQL 묶음(ROUND(p_area::numeric(6,2)), 0에서 먼 쪽 반올림)과 같아야 보이는 면적이 비교 대상 타입과 맞는다.
+    two = Decimal(repr(deal.record["area"])).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return str(two.quantize(Decimal("1"), ROUND_HALF_UP))
 
 
 def format_geupmae_message(deal: WatchedDeal) -> str:
@@ -96,7 +106,7 @@ def format_geupmae_message(deal: WatchedDeal) -> str:
     r = deal.record
     return (
         f"🔴 급매 조사 신호 · {deal.rule['display_name']} {_area_label(deal)}㎡\n"
-        f"{_eok(r['price_만원'])} ({r.get('floor')}층, 계약 {r['deal_date']}) · "
+        f"{_eok(r['price_만원'])} ({_floor(r.get('floor'))}, 계약 {r['deal_date']}) · "
         f"자기 {deal.ref_window}일 시세 {_eok(deal.ref_price)} 대비 {deal.dev_pct:+.1f}% (표본 {deal.ref_n})\n"
         "매수 신호 아님 — 왜 이 단지만 싼지 확인할 것"
     )
@@ -107,7 +117,7 @@ def _watched_line(deal: WatchedDeal) -> str:
     head = f"{_LABEL_EMOJI[deal.label]} {deal.rule['display_name']} {_area_label(deal)}  {_eok(r['price_만원'])}"
     if deal.dev_pct is not None:
         head += f" ({deal.dev_pct:+.1f}%)"
-    parts = [head, f"계약 {r['deal_date'][5:].replace('-', '/')}", f"{r.get('floor')}층"]
+    parts = [head, f"계약 {r['deal_date'][5:].replace('-', '/')}", _floor(r.get('floor'))]
     if r.get("floor") is not None and r["floor"] <= 2:
         parts.append("저층")
     if r.get("dealing_type") == "직거래":

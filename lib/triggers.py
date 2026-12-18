@@ -165,7 +165,7 @@ def evaluate_watched_deals(
 ) -> list[WatchedDeal]:
     """신규 매매 중 관심단지 거래를 자기 시세와 비교해 라벨을 붙인다.
 
-    거래당 첫 매칭 룰 1개만 쓴다(한 거래 = 요약 한 줄·급매 1통).
+    거래당 룰 1개만 쓴다(한 거래 = 요약 한 줄·급매 1통). 평형 지정 룰이 `any`보다 우선.
     저층·직거래는 기준가 오염 거래라 편차만 보여 주고 급매·고가 라벨은 붙이지 않는다.
     """
     deals: list[WatchedDeal] = []
@@ -188,6 +188,8 @@ def evaluate_watched_deals(
             stats, ref_failed = {}, True
 
         ref, n, window = pick_reference(stats)
+        # 룰 조회 순서는 보장되지 않는다 — 재평가 때 같은 룰(=같은 dedup 키)을 고르도록 평형 지정 룰·id 순으로 고정.
+        rule = min(matched, key=lambda r: (r.get("size_label") == "any", str(r["id"])))
         price = record["price_만원"]
         normal = (record.get("floor") or 0) >= 3 and record.get("dealing_type") == "중개거래"
         last = str(stats["last_deal_date"]) if stats.get("last_deal_date") else None
@@ -203,11 +205,16 @@ def evaluate_watched_deals(
             label = "high"
         else:
             label = "avg"
+        # 반올림하면 −7.96%가 '−8.0%'로 보이는데 라벨은 ⚪ — 0 쪽으로 잘라 표시가 판정을 넘지 않게 한다.
+        dev = None
+        if ref:
+            t = abs(price - ref) * 1000 // ref
+            dev = (t if price >= ref else -t) / 10
 
         deals.append(WatchedDeal(
-            rule=matched[0], record=record,
+            rule=rule, record=record,
             ref_price=ref, ref_n=n, ref_window=window,
-            dev_pct=round((price - ref) / ref * 100, 1) if ref else None,
+            dev_pct=dev,
             gap_days=gap, last_deal_date=last,
             normal=normal, label=label,
             dedup_key=f"geupmae:{record['id']}",

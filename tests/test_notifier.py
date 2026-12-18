@@ -142,7 +142,7 @@ def _wd(name="단지A", size="84", area=84.8, price=100000, floor=10, date="2026
         record={"id": id, "size_label": size, "area": area, "price_만원": price, "floor": floor,
                 "deal_date": date, "dealing_type": dealing},
         ref_price=ref, ref_n=n, ref_window=window, dev_pct=dev, gap_days=gap, last_deal_date=last,
-        normal=floor >= 3 and dealing == "중개거래", label=label,
+        normal=(floor or 0) >= 3 and dealing == "중개거래", label=label,
         dedup_key=f"geupmae:{id}", ref_failed=failed)
 
 
@@ -216,3 +216,20 @@ def test_summary_includes_geupmae_and_section():
     assert section in msg
     assert "특이사항 없음" not in msg
     assert "특이사항 없음" not in _summary(watched_section=section)
+
+
+def test_unknown_floor_is_labeled_not_none():
+    section = format_watched_section([_wd(floor=None)])
+    price_msg = format_price_message({"display_name": "단지A", "size_label": "84"},
+                                     {"price_만원": 198000, "floor": None, "deal_date": "2026-04-28",
+                                      "dealing_type": "중개거래"},
+                                     median_jeonse=None, sample_count_jeonse=0)
+    assert "None" not in section and "층 미상" in section
+    assert "None" not in price_msg and "층 미상" in price_msg
+
+
+def test_area_label_matches_sql_grouping():
+    # SQL은 ROUND(p_area::numeric(6,2))로 묶는다 — 요약에 보이는 면적이 비교 대상 타입과 같아야 한다.
+    labels = [format_watched_section([_wd(size="mid", area=a)]).splitlines()[1].split()[2]
+              for a in (76.497, 76.5, 76.494, 112.5)]
+    assert labels == ["77", "77", "76", "113"]

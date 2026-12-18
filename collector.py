@@ -421,10 +421,22 @@ def main() -> int:
     rules = load_alert_rules(client)
     logger.info("활성 알림 룰: %d개", len(rules))
 
-    price_sent = process_price_alerts(client, bot_token, chat_id, new_sales, rules, args.dry_run)
+    failed_stages: list[str] = []
+
+    def guarded(stage: str, fn, *fn_args) -> int:
+        # 새 거래는 이미 DB에 저장돼 다음 실행에 다시 오지 않는다 — 알림 단계가 죽어도 요약(🔴 줄 포함)은 보낸다.
+        try:
+            return fn(*fn_args)
+        except Exception:
+            logger.exception("%s 알림 단계 실패", stage)
+            failed_stages.append(stage)
+            return 0
+
+    price_sent = guarded("매매가", process_price_alerts, client, bot_token, chat_id, new_sales, rules, args.dry_run)
     deals = evaluate_watched_deals(new_sales, rules, partial(query_watch_reference, client))
-    geupmae_sent = process_geupmae_alerts(client, bot_token, chat_id, deals, args.dry_run)
-    jeonse_sent = process_jeonse_alerts(client, bot_token, chat_id, rules, today_iso, args.dry_run)
+    geupmae_sent = guarded("급매", process_geupmae_alerts, client, bot_token, chat_id, deals, args.dry_run)
+    jeonse_sent = guarded("전세가율", process_jeonse_alerts, client, bot_token, chat_id, rules, today_iso,
+                          args.dry_run)
 
     logger.info("발송 완료: price %d건, 급매 %d건, jeonse %d건 (관심단지 새 거래 %d건)",
                 price_sent, geupmae_sent, jeonse_sent, len(deals))
@@ -447,6 +459,8 @@ def main() -> int:
         summary = ("⚠️ 수집 실패 — 일부 구만 수집 (조기 종료)\n"
                    "원인 미확정: API 서버 장애 또는 러너 네트워크 차단\n"
                    "데이터는 다음 성공 실행에서 UPSERT로 보정됩니다\n\n") + summary
+    if failed_stages:
+        summary = f"⚠️ 알림 단계 실패: {', '.join(failed_stages)} — Actions 로그 확인\n\n" + summary
     if args.dry_run:
         logger.info("[DRY-RUN] would send summary: %s", summary.replace("\n", " | "))
     else:

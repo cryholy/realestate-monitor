@@ -59,8 +59,8 @@
 **Interfaces:**
 - Consumes: Task 1의 `reference_fn(apt_seq=, size_label=, area=, before=) -> dict` 형태
 - Produces: `pick_reference(stats: dict) -> tuple[int | None, int, int | None]` — (기준가, 표본, 창일수)
-- Produces: `@dataclass WatchedDeal` 필드 `rule: dict, record: dict, ref_price: int | None, ref_n: int, ref_window: int | None, dev_pct: float | None, gap_days: int | None, last_deal_date: str | None, normal: bool, label: str, dedup_key: str, ref_failed: bool = False, alert_type: str = "geupmae"`. `label ∈ {"geupmae", "high", "avg", "noref"}`, `dev_pct`는 소수 1자리 반올림(표시용)
-- Produces: `evaluate_watched_deals(new_sale_records: list[dict], rules: list[dict], reference_fn) -> list[WatchedDeal]` — 거래당 첫 매칭 룰 1개, 입력 순서 유지
+- Produces: `@dataclass WatchedDeal` 필드 `rule: dict, record: dict, ref_price: int | None, ref_n: int, ref_window: int | None, dev_pct: float | None, gap_days: int | None, last_deal_date: str | None, normal: bool, label: str, dedup_key: str, ref_failed: bool = False, alert_type: str = "geupmae"`. `label ∈ {"geupmae", "high", "avg", "noref"}`, `dev_pct`는 소수 1자리에서 0 쪽으로 자른 값(표시용 — 반올림하면 표시가 🔴·🔵 경계를 넘어 보임)
+- Produces: `evaluate_watched_deals(new_sale_records: list[dict], rules: list[dict], reference_fn) -> list[WatchedDeal]` — 거래당 룰 1개(평형 지정 룰 우선, 다음 id 순 — 룰 조회 순서 무관), 입력 순서 유지
 
 - [ ] **Step 1: 실패 테스트** (`reference_fn`은 고정 dict를 돌려주는 람다)
   - `test_pick_reference_prefers_180`: `{med_180: 100000, n_180: 3, med_365: 90000, n_365: 9}` → `(100000, 3, 180)`

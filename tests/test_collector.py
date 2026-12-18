@@ -191,7 +191,7 @@ def test_find_new_records_collapses_duplicate_ids_keeping_last():
     assert new[0]["cancel_type"] == "O"
 
 
-def test_main_wires_watchlist_into_alerts_and_summary(monkeypatch):
+def _run_main(monkeypatch, **overrides):
     # main()의 연결부는 단위 테스트가 닿지 않아, 입출력만 바꿔 한 번 끝까지 돌린다.
     import sys
     import collector
@@ -209,22 +209,44 @@ def test_main_wires_watchlist_into_alerts_and_summary(monkeypatch):
         persist("sale_records", [rec])
         return [rec], [], False
 
+    patches = {
+        "load_dotenv": lambda *a, **k: None,
+        "log_egress_ip": lambda: None,
+        "get_client": lambda url, key: object(),
+        "collect_records": fake_collect,
+        "find_new_records": lambda client, table, recs: recs,
+        "upsert_records": lambda client, table, recs: None,
+        "load_alert_rules": lambda client: [rule],
+        "query_watch_reference": lambda client, **kw: {
+            "med_180": 100000, "n_180": 5, "med_365": 100000, "n_365": 9, "last_deal_date": "2026-11-01"},
+        "dedup_check": lambda client, cands: cands,
+        "mark_alert_sent": lambda client, **kw: None,
+        "refresh_materialized_views": lambda client: None,
+        "send_telegram": lambda **kw: sent.append(kw["text"]),
+    } | overrides
     monkeypatch.setattr(sys, "argv", ["collector.py"])
-    monkeypatch.setattr(collector, "load_dotenv", lambda *a, **k: None)
-    monkeypatch.setattr(collector, "log_egress_ip", lambda: None)
-    monkeypatch.setattr(collector, "get_client", lambda url, key: object())
-    monkeypatch.setattr(collector, "collect_records", fake_collect)
-    monkeypatch.setattr(collector, "find_new_records", lambda client, table, recs: recs)
-    monkeypatch.setattr(collector, "upsert_records", lambda client, table, recs: None)
-    monkeypatch.setattr(collector, "load_alert_rules", lambda client: [rule])
-    monkeypatch.setattr(collector, "query_watch_reference", lambda client, **kw: {
-        "med_180": 100000, "n_180": 5, "med_365": 100000, "n_365": 9, "last_deal_date": "2026-11-01"})
-    monkeypatch.setattr(collector, "dedup_check", lambda client, cands: cands)
-    monkeypatch.setattr(collector, "mark_alert_sent", lambda client, **kw: None)
-    monkeypatch.setattr(collector, "refresh_materialized_views", lambda client: None)
-    monkeypatch.setattr(collector, "send_telegram", lambda **kw: sent.append(kw["text"]))
+    for name, fn in patches.items():
+        monkeypatch.setattr(collector, name, fn)
+    return collector.main(), sent
 
-    assert collector.main() == 0
+
+def test_main_wires_watchlist_into_alerts_and_summary(monkeypatch):
+    code, sent = _run_main(monkeypatch)
+
+    assert code == 0
+    assert not sent[-1].startswith("⚠️")
     assert any("급매 조사 신호 · 단지A 84㎡" in t for t in sent)
     assert "🏠 관심단지 새 거래 1건" in sent[-1]
     assert "급매  1건" in sent[-1]
+
+
+def test_main_alert_stage_failure_still_sends_summary_with_warning(monkeypatch):
+    def broken_dedup(client, cands):
+        raise RuntimeError("supabase down")
+
+    code, sent = _run_main(monkeypatch, dedup_check=broken_dedup)
+
+    assert code == 0
+    summary = sent[-1]
+    assert summary.startswith("⚠️ 알림 단계 실패: 급매")
+    assert "🔴 단지A 84" in summary
