@@ -123,7 +123,7 @@ def collect_records(
     fetch_sales=fetch_sales,
     fetch_rents=fetch_rents,
     sleep=time.sleep,
-) -> tuple[list[dict], list[dict], bool]:
+) -> tuple[list[dict], list[dict], bool, list[str]]:
     """대상 구 × 매매·전월세 × N개월 수집. 각 record에 id 부착.
 
     districts: 선택. [(lawd_cd, 이름)] — None이면 DISTRICT_LAWD_CDS 전체. 새 구 백필용.
@@ -134,10 +134,13 @@ def collect_records(
     max_consecutive_failures: 연속으로 이만큼의 구가 통째로(매매·전월세 모두) 실패하면
              외부 API 다운으로 보고 조기 종료한다. cron 타임아웃 누적을 막는 서킷 브레이커.
 
-    Returns: (sales, rents, aborted) — aborted=True면 서킷 브레이커로 조기 종료.
+    Returns: (sales, rents, aborted, failures) — aborted=True면 서킷 브레이커로 조기 종료.
+             failures는 실패한 배치 목록('전월세 강남구 202612', '매매 저장 성동구 202612').
+             서킷 브레이커가 안 켜지는 부분 실패(한 구·한 종류)를 요약에 드러내는 데 쓴다.
     """
     sales: list[dict] = []
     rents: list[dict] = []
+    failures: list[str] = []
     consecutive_failures = 0
     aborted = False
 
@@ -152,8 +155,10 @@ def collect_records(
 
             sales.extend(sale_batch)
             rents.extend(rent_batch)
+            failures += [f"{label} {district_name} {ymd}"
+                         for label, ok in (("매매", sale_ok), ("전월세", rent_ok)) if not ok]
             if persist is not None:
-                for table, batch in (("sale_records", sale_batch), ("rent_records", rent_batch)):
+                for table, label, batch in (("sale_records", "매매", sale_batch), ("rent_records", "전월세", rent_batch)):
                     if not batch:
                         continue
                     try:
@@ -162,6 +167,7 @@ def collect_records(
                         logger.error(
                             "%s 저장 실패 lawd=%s ymd=%s (이 배치 건너뜀, 나머지 구·하트비트 계속): %s",
                             table, lawd_cd, ymd, e)
+                        failures.append(f"{label} 저장 {district_name} {ymd}")
 
             if sale_ok or rent_ok:
                 consecutive_failures = 0
@@ -176,7 +182,7 @@ def collect_records(
 
             sleep(0.5)   # rate limit safety margin
 
-    return sales, rents, aborted
+    return sales, rents, aborted, failures
 
 
 def find_new_records(client, table: str, candidate_records: list[dict]) -> list[dict]:
@@ -201,6 +207,21 @@ def find_new_records(client, table: str, candidate_records: list[dict]) -> list[
     return [r for r in candidate_records if r["id"] not in existing]
 
 
+def _deliver(client, bot_token: str, chat_id: str, msg: str, *,
+             rule_id, dedup_key: str, alert_type: str, label: str) -> tuple[int, int]:
+    """(발송 1/0, 실패 1/0). 매매가·급매는 새 거래로만 평가돼 발송 실패가 재발송되지 않는다(전세가율은 매일 재평가)."""
+    try:
+        send_telegram(token=bot_token, chat_id=chat_id, text=msg)
+    except Exception as e:
+        logger.error("%s 알림 발송 실패: %s", label, e)
+        return 0, 1
+    try:
+        mark_alert_sent(client, rule_id=rule_id, dedup_key=dedup_key, alert_type=alert_type)
+    except Exception as e:
+        logger.error("%s 알림은 나갔으나 발송 기록 실패(재평가되면 중복 발송 가능): %s", label, e)
+    return 1, 0
+
+
 def process_price_alerts(
     client,
     bot_token: str,
@@ -208,16 +229,16 @@ def process_price_alerts(
     new_sales: list[dict],
     rules: list[dict],
     dry_run: bool,
-) -> int:
-    """가격 임계값 도달 후보 평가 → dedup → 발송."""
+) -> tuple[int, int]:
+    """가격 임계값 도달 후보 평가 → dedup → 발송. (발송, 실패) 건수."""
     candidates = evaluate_price_threshold(new_sales, rules)
     if not candidates:
-        return 0
+        return 0, 0
 
     cand_dicts = [{"rule_id": c.rule_id, "dedup_key": c.dedup_key} for c in candidates]
     new_keys = {(d["rule_id"], d["dedup_key"]) for d in dedup_check(client, cand_dicts)}
 
-    sent_count = 0
+    sent_count = failed_count = 0
     for c in candidates:
         if (c.rule_id, c.dedup_key) not in new_keys:
             continue
@@ -242,14 +263,12 @@ def process_price_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        try:
-            send_telegram(token=bot_token, chat_id=chat_id, text=msg)
-            mark_alert_sent(client, rule_id=c.rule_id, dedup_key=c.dedup_key, alert_type=c.alert_type)
-            sent_count += 1
-        except Exception as e:
-            logger.error("price 알림 발송 실패 (재시도는 다음 cron): %s", e)
+        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=c.rule_id,
+                                dedup_key=c.dedup_key, alert_type=c.alert_type, label="매매가")
+        sent_count += sent
+        failed_count += failed
 
-    return sent_count
+    return sent_count, failed_count
 
 
 def process_geupmae_alerts(
@@ -258,16 +277,16 @@ def process_geupmae_alerts(
     chat_id: str,
     deals: list[WatchedDeal],
     dry_run: bool,
-) -> int:
-    """관심단지 새 거래 중 급매(자기 시세 −8% 이하) → dedup → 발송."""
+) -> tuple[int, int]:
+    """관심단지 새 거래 중 급매(자기 시세 −8% 이하) → dedup → 발송. (발송, 실패) 건수."""
     candidates = [d for d in deals if d.label == "geupmae"]
     if not candidates:
-        return 0
+        return 0, 0
 
     cand_dicts = [{"rule_id": d.rule["id"], "dedup_key": d.dedup_key} for d in candidates]
     new_keys = {(c["rule_id"], c["dedup_key"]) for c in dedup_check(client, cand_dicts)}
 
-    sent_count = 0
+    sent_count = failed_count = 0
     for d in candidates:
         if (d.rule["id"], d.dedup_key) not in new_keys:
             continue
@@ -282,14 +301,12 @@ def process_geupmae_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        try:
-            send_telegram(token=bot_token, chat_id=chat_id, text=msg)
-            mark_alert_sent(client, rule_id=d.rule["id"], dedup_key=d.dedup_key, alert_type=d.alert_type)
-            sent_count += 1
-        except Exception as e:
-            logger.error("급매 알림 발송 실패: %s", e)
+        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=d.rule["id"],
+                                dedup_key=d.dedup_key, alert_type=d.alert_type, label="급매")
+        sent_count += sent
+        failed_count += failed
 
-    return sent_count
+    return sent_count, failed_count
 
 
 def process_jeonse_alerts(
@@ -299,8 +316,8 @@ def process_jeonse_alerts(
     rules: list[dict],
     today: str,
     dry_run: bool,
-) -> int:
-    """전세가율 임계값 도달 후보 평가 → dedup → 발송."""
+) -> tuple[int, int]:
+    """전세가율 임계값 도달 후보 평가 → dedup → 발송. (발송, 실패) 건수."""
     candidates = evaluate_jeonse_ratio(
         rules=rules,
         median_sale_fn=partial(query_median_sale_price, client),
@@ -308,12 +325,12 @@ def process_jeonse_alerts(
         today=today,
     )
     if not candidates:
-        return 0
+        return 0, 0
 
     cand_dicts = [{"rule_id": c.rule_id, "dedup_key": c.dedup_key} for c in candidates]
     new_keys = {(d["rule_id"], d["dedup_key"]) for d in dedup_check(client, cand_dicts)}
 
-    sent_count = 0
+    sent_count = failed_count = 0
     for c in candidates:
         if (c.rule_id, c.dedup_key) not in new_keys:
             continue
@@ -338,14 +355,12 @@ def process_jeonse_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        try:
-            send_telegram(token=bot_token, chat_id=chat_id, text=msg)
-            mark_alert_sent(client, rule_id=c.rule_id, dedup_key=c.dedup_key, alert_type=c.alert_type)
-            sent_count += 1
-        except Exception as e:
-            logger.error("jeonse 알림 발송 실패: %s", e)
+        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=c.rule_id,
+                                dedup_key=c.dedup_key, alert_type=c.alert_type, label="전세가율")
+        sent_count += sent
+        failed_count += failed
 
-    return sent_count
+    return sent_count, failed_count
 
 
 def refresh_materialized_views(client) -> None:
@@ -364,7 +379,7 @@ def main() -> int:
     parser.add_argument("--backfill-months", type=int, default=2,
                         help="N개월 fetch (기본 2: 이번달 + 직전달)")
     parser.add_argument("--skip-fetch", action="store_true",
-                        help="API fetch skip (DB 트리거만 평가, 디버그용)")
+                        help="API fetch 생략 — 신규 거래가 없어 전세가율만 평가된다. --dry-run과 함께 쓸 것(디버그용)")
     args = parser.parse_args()
 
     setup_logging()
@@ -400,6 +415,11 @@ def main() -> int:
     sales: list[dict] = []
     rents: list[dict] = []
     aborted = False
+    fetch_failures: list[str] = []
+
+    # 저장 전에 읽는다 — 저장 뒤 여기서 죽으면 재실행해도 그 거래는 신규가 아니라 알림이 영영 빠진다.
+    rules = load_alert_rules(client)
+    logger.info("활성 알림 룰: %d개", len(rules))
 
     if not args.skip_fetch:
         # 구 단위 점진 저장: fetch 직후 신규 식별(upsert 전!) → upsert. 중간에 서킷
@@ -408,12 +428,14 @@ def main() -> int:
             target = new_sales if table == "sale_records" else new_rents
             # 신규 식별은 read-only라 dry-run에서도 수행(후보 평가·로그에 필요).
             # 실제 쓰기(upsert)만 dry-run에서 스킵 → backfill --dry-run과 동일 시맨틱.
-            target.extend(find_new_records(client, table, records))
+            new = find_new_records(client, table, records)
             if not args.dry_run:
                 upsert_records(client, table, records)
+            # 집계는 저장 성공 뒤에 — 저장 실패한 배치는 다음 실행에 다시 신규로 와서 그때 알린다.
+            target.extend(new)
 
         logger.info("데이터 수집 시작 (직전 %d개월, %d개 구)", args.backfill_months, len(DISTRICT_LAWD_CDS))
-        sales, rents, aborted = collect_records(
+        sales, rents, aborted, fetch_failures = collect_records(
             service_key, args.backfill_months, persist=persist)
         logger.info("수집 완료: 매매 %d건, 전월세 %d건", len(sales), len(rents))
         logger.info("DB 신규: 매매 %d건, 전월세 %d건", len(new_sales), len(new_rents))
@@ -421,23 +443,29 @@ def main() -> int:
             logger.warning(
                 "수집 실패로 일부 구만 수집하고 조기 종료했습니다 "
                 "(API 서버 장애 / 러너 네트워크 차단 둘 다 가능 — 위 egress IP 로그 참고)")
-
-    rules = load_alert_rules(client)
-    logger.info("활성 알림 룰: %d개", len(rules))
+        if fetch_failures:
+            logger.warning("일부 수집 실패 %d건: %s", len(fetch_failures), ", ".join(fetch_failures))
 
     failed_stages: list[str] = []
 
-    def guarded(stage: str, fn, *fn_args) -> int:
-        # 새 거래는 이미 DB에 저장돼 다음 실행에 다시 오지 않는다 — 알림 단계가 죽어도 요약(🔴 줄 포함)은 보낸다.
+    def attempt(stage: str, fn, *fn_args, default):
+        # 새 거래는 이미 DB에 저장돼 다음 실행에 다시 오지 않는다 — 어느 단계가 죽어도 요약(🔴 줄 포함)은 보낸다.
         try:
             return fn(*fn_args)
         except Exception:
-            logger.exception("%s 알림 단계 실패", stage)
+            logger.exception("%s 단계 실패", stage)
             failed_stages.append(stage)
-            return 0
+            return default
+
+    def guarded(stage: str, fn, *fn_args) -> int:
+        sent, failed = attempt(stage, fn, *fn_args, default=(0, 0))
+        if failed:
+            failed_stages.append(f"{stage} 발송 {failed}건")
+        return sent
 
     price_sent = guarded("매매가", process_price_alerts, client, bot_token, chat_id, new_sales, rules, args.dry_run)
-    deals = evaluate_watched_deals(new_sales, rules, partial(query_watch_reference, client))
+    deals = attempt("관심단지 평가", evaluate_watched_deals, new_sales, rules,
+                    partial(query_watch_reference, client), default=[])
     geupmae_sent = guarded("급매", process_geupmae_alerts, client, bot_token, chat_id, deals, args.dry_run)
     jeonse_sent = guarded("전세가율", process_jeonse_alerts, client, bot_token, chat_id, rules, today_iso,
                           args.dry_run)
@@ -457,14 +485,19 @@ def main() -> int:
         price_alerts_sent=price_sent,
         jeonse_alerts_sent=jeonse_sent,
         geupmae_alerts_sent=geupmae_sent,
-        watched_section=format_watched_section(deals),
+        watched_section=attempt("관심단지 요약", format_watched_section, deals, default=""),
+        has_warning=bool(failed_stages or fetch_failures or aborted),
     )
+    if fetch_failures:
+        shown = ", ".join(fetch_failures[:5]) + (" 외" if len(fetch_failures) > 5 else "")
+        summary = f"⚠️ 일부 수집 실패 {len(fetch_failures)}건: {shown} — Actions 로그 확인\n\n" + summary
     if aborted:
         summary = ("⚠️ 수집 실패 — 일부 구만 수집 (조기 종료)\n"
                    "원인 미확정: API 서버 장애 또는 러너 네트워크 차단\n"
                    "데이터는 다음 성공 실행에서 UPSERT로 보정됩니다\n\n") + summary
     if failed_stages:
         summary = f"⚠️ 알림 단계 실패: {', '.join(failed_stages)} — Actions 로그 확인\n\n" + summary
+    summary_failed = False
     if args.dry_run:
         logger.info("[DRY-RUN] would send summary: %s", summary.replace("\n", " | "))
     else:
@@ -472,11 +505,13 @@ def main() -> int:
             send_telegram(token=bot_token, chat_id=chat_id, text=summary)
         except Exception as e:
             logger.error("요약 알림 발송 실패: %s", e)
+            summary_failed = True
 
     if not args.dry_run:
         refresh_materialized_views(client)
 
-    return 0
+    # 요약은 유일한 하트비트 — 텔레그램이 고장 나면 Actions 실패 메일로라도 알린다.
+    return 1 if summary_failed else 0
 
 
 if __name__ == "__main__":

@@ -147,7 +147,7 @@ def _run_main(dry: bool):
         if persist is not None:
             persist("sale_records", [sale])
             persist("rent_records", [])
-        return [sale], [], False
+        return [sale], [], False, []
 
     env = {
         "MOLIT_SERVICE_KEY": "k", "TELEGRAM_BOT_TOKEN": "t",
@@ -157,6 +157,7 @@ def _run_main(dry: bool):
 
     with (
         patch.object(C, "load_dotenv", lambda *a, **k: None),
+        patch.object(C, "log_egress_ip", lambda: None),
         patch.object(C, "get_client", lambda *a, **k: MagicMock()),
         patch.object(C, "collect_records", fake_collect),
         patch.object(C, "find_new_records", lambda c, t, r: r),
@@ -226,7 +227,7 @@ def test_jeonse_ratio_boundary_no_round_false_positive():
 
 # ── quick-win: 비수치 excluUseAr가 배치 전체를 드롭시키지 않음 ───────────
 def test_parse_xml_tolerates_nonnumeric_area():
-    """비수치 excluUseAr('-') 1건이 ValueError로 구-월 배치 전체를 드롭시키면 안 된다."""
+    """비수치 excluUseAr('-') 1건이 ValueError로 구-월 배치 전체를 드롭시키면 안 된다 — 그 1건만 빠진다."""
     from lib.api import parse_xml
 
     xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -234,7 +235,10 @@ def test_parse_xml_tolerates_nonnumeric_area():
   <item><aptSeq>11000-0001</aptSeq><sggCd>11710</sggCd><excluUseAr>-</excluUseAr>
         <dealYear>2026</dealYear><dealMonth>6</dealMonth><dealDay>10</dealDay>
         <dealAmount>198,000</dealAmount></item>
+  <item><aptSeq>11000-0001</aptSeq><sggCd>11710</sggCd><excluUseAr>84.97</excluUseAr>
+        <dealYear>2026</dealYear><dealMonth>6</dealMonth><dealDay>11</dealDay>
+        <dealAmount>199,000</dealAmount></item>
 </items></body></response>"""
     recs = parse_xml(xml, kind="sale")
     assert len(recs) == 1
-    assert recs[0]["area"] == 0.0
+    assert recs[0]["area"] == 84.97

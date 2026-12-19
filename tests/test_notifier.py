@@ -78,13 +78,10 @@ def test_format_summary_message_contains_key_stats():
     assert "2026-05-14 14:30 KST" in msg, "실행 시각 누락"
     # 핵심 통계가 메시지에 포함돼야 함 — 본문 작성 시 자유롭게 포맷팅하되
     # 아래 숫자들은 어떤 형태로든 들어가야 보고로서 의미가 있음.
-    assert "1234" in msg or "1,234" in msg, "sales_total 누락"
-    assert "56" in msg, "sales_new 누락"
-    assert "987" in msg, "rents_total 누락"
-    assert "34" in msg, "rents_new 누락"
-    assert "12" in msg, "rules_active 누락"
-    # 알림 발송 건수 — price_sent=2, jeonse_sent=1
-    assert "2" in msg and "1" in msg, "알림 건수 누락"
+    assert "1,234건 (신규 56건)" in msg, "매매 건수 누락"
+    assert "987건 (신규 34건)" in msg, "전월세 건수 누락"
+    assert "알림 룰 12개" in msg, "rules_active 누락"
+    assert "매매가 임계값  2건" in msg and "전세가율 임계값  1건" in msg, "알림 건수 누락"
 
 
 def test_format_summary_message_zero_alerts():
@@ -233,3 +230,25 @@ def test_area_label_matches_sql_grouping():
     labels = [format_watched_section([_wd(size="mid", area=a)]).splitlines()[1].split()[2]
               for a in (76.497, 76.5, 76.494, 112.5)]
     assert labels == ["77", "77", "76", "113"]
+
+
+def test_send_telegram_error_hides_token(monkeypatch):
+    # requests 연결 오류 문자열에는 /bot<TOKEN>/sendMessage URL이 그대로 담긴다.
+    import requests
+    import lib.notifier as notifier
+
+    def boom(url, **kw):
+        raise requests.ConnectionError(f"Max retries exceeded with url: {url}")
+
+    monkeypatch.setattr(notifier.requests, "post", boom)
+    with pytest.raises(RuntimeError) as ei:
+        notifier.send_telegram(token="123:SECRET", chat_id="c", text="t")
+
+    assert "SECRET" not in str(ei.value)
+    # from e면 __cause__로, from 없이 던지면 __context__로 원 예외(토큰 포함)가 traceback에 찍힌다.
+    assert ei.value.__cause__ is None and ei.value.__suppress_context__
+
+
+def test_summary_with_warning_drops_all_clear():
+    assert "특이사항 없음" not in _summary(has_warning=True)
+    assert "특이사항 없음" in _summary()

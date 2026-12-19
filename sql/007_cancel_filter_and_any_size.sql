@@ -7,7 +7,8 @@
 --   M4) 취소거래 제외 필터가 RPC/MV 전무 → 신고가후취소가 median을 오염.
 --       취소 신호는 cancel_type='O'로 판정한다. cancel_date는 MOLIT cdealDay 형식이
 --       8자리 YYYYMMDD가 아니라 항상 null이라 신뢰 불가(DB 347건 취소거래 검증).
---       (취소 상태가 재수집 시 반영되려면 upsert가 DO UPDATE여야 함 — lib/db.py 참고)
+--       (취소 상태가 재수집 시 반영되려면 upsert가 DO UPDATE여야 함 — lib/db.py 참고.
+--        일일 수집 창이 최근 2개월이라 그 밖에서 늦게 신고된 해제는 반영되지 않는다)
 -- rent_records에는 취소 개념이 없으므로 전세 경로엔 취소 필터를 넣지 않는다.
 --
 -- ✅ 적용됨: 2026-07-15 프로덕션(flsbxpjywjuhylfwnrby)에 마이그레이션

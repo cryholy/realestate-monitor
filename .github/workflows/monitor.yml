@@ -19,6 +19,15 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+# 수동 실행·지연된 schedule·백필이 겹치면 같은 거래를 둘 다 신규로 보고 급매를 두 번 보낸다.
+concurrency:
+  group: rem-db
+  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — schedule이 취소되면 healthcheck가 경보한다.
+  queue: max
+
 jobs:
   collect:
     runs-on: ubuntu-latest
@@ -27,6 +36,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5

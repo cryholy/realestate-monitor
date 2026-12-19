@@ -241,3 +241,9 @@ def test_ok_verdict_does_not_requery():
 
     assert verdict == "ok"
     assert len(calls) == 1
+
+
+def test_failed_alert_warns_that_rerun_cannot_recover_new_trades():
+    # 실패 run도 새 거래를 이미 저장했을 수 있다 — 재실행하면 '신규 0건 ✅'이 나와 없던 일처럼 보인다.
+    text = healthcheck.build_alert_text("failed", _run(1, conclusion="failure"), 1, now=NOW, repo="o/r")
+    assert "재실행해도" in text and "복구되지 않" in text

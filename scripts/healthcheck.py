@@ -8,6 +8,10 @@ GitHub Actions의 schedule은 정시 보장이 없어 매 실행이 수 시간�
 '최신 success가 N분 이내'식 과민 임계값은 오탐을 양산한다. ②는 지연과 무관하게
 정확하므로 ①의 임계값은 넉넉히(>1일) 두고, 실제 run 실패는 ②로 당일에 잡는다.
 
+②가 보는 것은 run 종료 상태뿐이다. 일부 구·종류 수집 실패와 알림 단계 실패는 run이
+성공으로 끝나므로 여기서 잡히지 않고, 텔레그램 요약 맨 위 ⚠️ 줄로만 드러난다.
+요약 발송 자체가 실패하면 monitor가 1로 끝나 ②에 걸린다.
+
 (주의) DB의 fetched_at은 신규 거래가 0건이면 갱신되지 않으므로 워크플로우 실행 신호로
 사용할 수 없다. 자동화 누락 감지에는 GitHub Actions run history가 단일 진실 원천.
 """
@@ -208,6 +212,7 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
         f"실행 시각  {last_kst}\n"
         f"확인 시각  {now_kst}\n\n"
         "▶︎ 점검: GitHub Actions에서 monitor.yml 최근 run 로그 확인\n"
+        "※ 실패한 run도 새 거래를 이미 저장했을 수 있어, 재실행해도 그 거래의 급매·요약 줄은 복구되지 않습니다\n"
         f"{manual}"
     )
 

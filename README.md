@@ -40,6 +40,7 @@ Studio → SQL Editor에서 **반드시 아래 순서대로** 실행 (006은 004
 - `sql/007_cancel_filter_and_any_size.sql` — 매매 median RPC/MV를 취소거래 제외 + `size_label='any'` 지원으로 대체 (005의 search_path·REVOKE, 004의 sgg_name을 재명시해 유지)
 - `sql/008_watch_reference.sql` — 관심단지 급매 알림·일일 요약용 기준 통계 RPC `watch_reference` (없으면 모든 관심단지 거래가 `기준 조회 실패`로 나오고 급매 알림이 울리지 않음)
 - `sql/009_district_bundang.sql` — `districts`에 분당구(41135) 추가 (`collector.py`의 `DISTRICT_LAWD_CDS`와 짝)
+- `sql/010_alert_rules_size_label_check.sql` — `alert_rules.size_label`을 `59`·`mid`·`84`·`other`·`any`로 제한하고, `any` 룰의 `min_jeonse_ratio`를 비운 뒤 금지 (켜진 것처럼 보이지만 평가되지 않는 룰 방지)
 
 또는 Supabase MCP 자동 적용.
 
@@ -55,10 +56,13 @@ python3.11 -m pip install --user -r requirements.txt
 
 ```bash
 python3.11 scripts/backfill.py --months 12
-# ~5분 소요, 10개 구 × 12개월 × 매매·전세 = 240 API 호출
+# 10개 구 × 12개월 × 매매·전세 = 240회 이상 API 호출 (1,000건 넘는 구·월은 페이지 수만큼 더)
 ```
 
 로컬 Python이 TLS 프록시에 막히는 환경에서는 Actions의 `backfill.yml`을 수동 실행한다. 구를 새로 넣을 때는 `lawd`에 그 구 코드만 넣어 기존 구를 다시 받지 않는다 (예: `gh workflow run backfill.yml -f months=19 -f lawd=41135`).
+
+- 백필은 구·월 단위로 바로 저장하고, 실패한 구·월이 있으면 목록을 남기고 1로 끝난다. 월만 고르는 옵션은 없어 그 구를 `lawd`로 다시 돌린다. 서킷 브레이커로 조기 종료했으면 목록 밖의 구·월도 비어 있으니 같은 인자로 전체를 다시 돌린다.
+- 백필은 신규 판정·알림을 하지 않는다. 최근 2개월을 포함해 돌리면 마지막 cron 뒤 공개된 거래를 백필이 먼저 넣어, 그 거래의 급매·요약 줄이 나가지 않는다. 그래서 새 구는 백필을 먼저 끝낸 뒤 관심단지로 등록한다.
 
 ### 6. 관심 매물 등록 (Supabase Studio)
 
@@ -68,6 +72,7 @@ SELECT * FROM v_complexes
 WHERE apt_name LIKE '%예시단지A%' AND sgg_cd = '11710';
 
 -- alert_rules INSERT — max_price_만원은 선택(NULL이면 가격선 알림 없이 급매·요약만).
+-- size_label 'any'는 평형이 섞여 전세가율을 계산하지 않으므로 min_jeonse_ratio를 비운다(010 CHECK).
 -- 같은 단지 평형별 룰은 display_name을 같게 둔다(rem-trend가 apt_seq·display_name으로 묶어, 다르면 같은 단지가 두 줄로 나옴).
 INSERT INTO alert_rules (apt_seq, display_name, size_label, max_price_만원, min_jeonse_ratio)
 VALUES ('11000-0001', '예시단지A', '84', NULL, 0.65);

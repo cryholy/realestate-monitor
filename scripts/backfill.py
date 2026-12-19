@@ -69,12 +69,19 @@ def main() -> int:
         logger.error("%s", e)
         return 2
 
+    def persist(table: str, records: list[dict]) -> None:
+        # 구·월 단위로 바로 저장해 timeout·중간 예외에도 받은 만큼은 남긴다. 100건씩: 크게 보내면 Supabase timeout.
+        for i in range(0, len(records), 100):
+            upsert_records(client, table, records[i:i+100])
+
     logger.info("백필 시작: %d개월 × %d개 구(%s) × 매매·전세",
                 args.months, len(districts), ", ".join(name for _, name in districts))
-    sales, rents, aborted = collect_records(service_key, args.months, districts=districts)
+    sales, rents, aborted, failures = collect_records(
+        service_key, args.months, districts=districts, persist=None if args.dry_run else persist)
     logger.info("수집: 매매 %d건, 전세 %d건", len(sales), len(rents))
     if aborted:
-        logger.warning("수집 실패로 일부만 수집하고 조기 종료 (받은 만큼만 UPSERT)")
+        logger.error("서킷 브레이커로 조기 종료 — 아래 실패 목록 밖의 구·월도 시도하지 못했다. "
+                     "같은 인자로 전체를 다시 돌릴 것 (받은 만큼은 이미 UPSERT)")
 
     if args.dry_run:
         logger.info("[DRY-RUN] UPSERT skip — 첫 5개 매매 sample:")
@@ -82,23 +89,12 @@ def main() -> int:
             logger.info("  %s %s %s %s만원 %s㎡",
                         r.get("apt_name"), r.get("size_label"),
                         r.get("deal_date"), r.get("price_만원"), r.get("area"))
-        return 0
 
-    # 100건씩 batch UPSERT (Supabase 한 번에 크게 보내면 timeout 가능)
-    BATCH = 100
-    total_sale = len(sales)
-    for i in range(0, total_sale, BATCH):
-        upsert_records(client, "sale_records", sales[i:i+BATCH])
-        if (i // BATCH) % 10 == 0:
-            logger.info("매매 UPSERT 진행: %d/%d", min(i+BATCH, total_sale), total_sale)
-
-    total_rent = len(rents)
-    for i in range(0, total_rent, BATCH):
-        upsert_records(client, "rent_records", rents[i:i+BATCH])
-        if (i // BATCH) % 10 == 0:
-            logger.info("전월세 UPSERT 진행: %d/%d", min(i+BATCH, total_rent), total_rent)
-
-    logger.info("백필 완료: 매매 %d / 전세 %d UPSERT", total_sale, total_rent)
+    if failures:
+        # 일일 수집은 최근 2개월만 다시 받으므로 여기서 빠진 과거 월은 다시 백필하기 전까지 비어 있다.
+        logger.error("백필 실패 %d건 — 이 구·월은 다시 백필해야 한다: %s", len(failures), ", ".join(failures))
+        return 1
+    logger.info("백필 완료: 매매 %d / 전세 %d", len(sales), len(rents))
     return 0
 
 

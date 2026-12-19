@@ -80,7 +80,7 @@ def evaluate_jeonse_ratio(
     min_samples: int = 5,
     lookback_days: int = 90,
 ) -> list[JeonseCandidate]:
-    """alert_rules 중 min_jeonse_ratio 설정된 룰을 평가.
+    """alert_rules 중 min_jeonse_ratio 설정된 룰을 평가 (size_label 'any' 룰은 제외).
 
     각 룰마다:
     - median_sale_fn / median_jeonse_fn 호출 → (median 값, 표본 수) 튜플
@@ -98,6 +98,9 @@ def evaluate_jeonse_ratio(
         if rule.get("min_jeonse_ratio") is None:
             continue
         if not rule.get("enabled", True):
+            continue
+        # 'any'는 단지 전 평형을 한 중위값으로 묶어 매매·전세의 평형 구성이 다르면 비율이 무의미하다.
+        if rule["size_label"] == "any":
             continue
 
         median_sale, n_sale = median_sale_fn(

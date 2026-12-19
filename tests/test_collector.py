@@ -24,7 +24,7 @@ def test_aborts_after_consecutive_district_failures():
         attempted.append(lawd_cd)
         raise RuntimeError("API down")
 
-    sales, rents, aborted = collect_records(
+    sales, rents, aborted, _ = collect_records(
         "KEY", months=1,
         max_consecutive_failures=3,
         fetch_sales=failing, fetch_rents=failing,
@@ -40,7 +40,7 @@ def test_aborts_after_consecutive_district_failures():
 def test_persists_each_district_incrementally():
     persisted = []
 
-    sales, rents, aborted = collect_records(
+    sales, rents, aborted, _ = collect_records(
         "KEY", months=1,
         persist=lambda table, recs: persisted.append((table, len(recs))),
         fetch_sales=lambda *, lawd_cd, ymd, service_key: [_sale(lawd_cd)],
@@ -65,7 +65,7 @@ def test_persist_failure_isolated_per_district():
             raise RuntimeError("DB rejected batch (bad row)")
         ok_saves.append((table, recs[0]["apt_seq"]))
 
-    sales, rents, aborted = collect_records(
+    sales, rents, aborted, _ = collect_records(
         "KEY", months=1,
         persist=persist,
         fetch_sales=lambda *, lawd_cd, ymd, service_key: [_sale(lawd_cd)],
@@ -85,7 +85,7 @@ def test_does_not_abort_when_failures_not_consecutive():
     def fail_rent(*, lawd_cd, ymd, service_key):
         raise RuntimeError("rent down")
 
-    sales, rents, aborted = collect_records(
+    sales, rents, aborted, _ = collect_records(
         "KEY", months=1,
         max_consecutive_failures=3,
         fetch_sales=lambda *, lawd_cd, ymd, service_key: [_sale(lawd_cd)],
@@ -155,9 +155,8 @@ def _patch_io(monkeypatch, *, existing=()):
 def test_geupmae_alerts_sends_only_geupmae(monkeypatch):
     collector, sent, marked = _patch_io(monkeypatch)
 
-    n = collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False)
-
-    assert n == 1 and len(sent) == 1
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (1, 0)
+    assert len(sent) == 1
     assert "급매 조사 신호" in sent[0]
     assert marked == [{"rule_id": "r84", "dedup_key": "geupmae:g1", "alert_type": "geupmae"}]
 
@@ -165,14 +164,14 @@ def test_geupmae_alerts_sends_only_geupmae(monkeypatch):
 def test_geupmae_alerts_respects_dedup(monkeypatch):
     collector, sent, marked = _patch_io(monkeypatch, existing={"geupmae:g1"})
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == 0
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (0, 0)
     assert sent == [] and marked == []
 
 
 def test_geupmae_alerts_dry_run_sends_nothing(monkeypatch):
     collector, sent, marked = _patch_io(monkeypatch)
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=True) == 0
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=True) == (0, 0)
     assert sent == [] and marked == []
 
 
@@ -191,15 +190,18 @@ def test_find_new_records_collapses_duplicate_ids_keeping_last():
     assert new[0]["cancel_type"] == "O"
 
 
+_REC = {"id": "g1", "apt_seq": "A", "size_label": "84", "area": 84.8, "price_만원": 90000,
+        "deal_date": "2026-12-01", "floor": 10, "dealing_type": "중개거래", "cancel_type": None}
+_RULE = {"id": "r84", "apt_seq": "A", "size_label": "84", "enabled": True,
+         "display_name": "단지A", "max_price_만원": None, "min_jeonse_ratio": None}
+
+
 def _run_main(monkeypatch, **overrides):
     # main()의 연결부는 단위 테스트가 닿지 않아, 입출력만 바꿔 한 번 끝까지 돌린다.
     import sys
     import collector
 
-    rec = {"id": "g1", "apt_seq": "A", "size_label": "84", "area": 84.8, "price_만원": 90000,
-           "deal_date": "2026-12-01", "floor": 10, "dealing_type": "중개거래", "cancel_type": None}
-    rule = {"id": "r84", "apt_seq": "A", "size_label": "84", "enabled": True,
-            "display_name": "단지A", "max_price_만원": None, "min_jeonse_ratio": None}
+    rec, rule = _REC, _RULE
     for k in ("MOLIT_SERVICE_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
               "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
         monkeypatch.setenv(k, "x")
@@ -207,7 +209,7 @@ def _run_main(monkeypatch, **overrides):
 
     def fake_collect(service_key, months, *, persist):
         persist("sale_records", [rec])
-        return [rec], [], False
+        return [rec], [], False, []
 
     patches = {
         "load_dotenv": lambda *a, **k: None,
@@ -260,7 +262,7 @@ def test_collects_only_given_districts():
         attempted.append((lawd_cd, ymd))
         return [_sale(lawd_cd)]
 
-    sales, rents, aborted = collect_records(
+    sales, rents, aborted, _ = collect_records(
         "KEY", months=2,
         districts=[("41135", "분당구")],
         fetch_sales=fetch, fetch_rents=lambda **_: [],
@@ -275,3 +277,161 @@ def test_collects_only_given_districts():
 
 def test_bundang_is_a_collection_target():
     assert ("41135", "분당구") in DISTRICT_LAWD_CDS
+
+
+# ── 리뷰 반영: 조용한 실패·유실 경로 ─────────────────────────────────────
+
+def test_collect_records_lists_failed_batches():
+    # 매매만 죽거나 한 구만 죽으면 서킷 브레이커가 안 켜져 요약에 아무 흔적이 없었다.
+    from collector import ymd_list
+    ymd = ymd_list(1)[0]
+
+    def fail_gangnam_rent(*, lawd_cd, ymd, service_key):
+        if lawd_cd == "11680":
+            raise RuntimeError("boom")
+        return [_rent(lawd_cd)]
+
+    def persist(table, recs):
+        if table == "sale_records" and recs[0]["apt_seq"] == "11200":
+            raise RuntimeError("db down")
+
+    *_, aborted, failures = collect_records(
+        "KEY", 1, persist=persist, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])],
+        fetch_rents=fail_gangnam_rent, sleep=lambda s: None)
+
+    assert not aborted
+    assert sorted(failures) == sorted([f"전월세 강남구 {ymd}", f"매매 저장 성동구 {ymd}"])
+
+
+def test_main_summary_warns_on_partial_collection_failure(monkeypatch):
+    code, sent = _run_main(
+        monkeypatch, collect_records=lambda key, months, *, persist: ([], [], False, ["매매 분당구 202612"]))
+
+    assert code == 0
+    assert sent[-1].startswith("⚠️ 일부 수집 실패 1건: 매매 분당구 202612")
+    assert "특이사항 없음" not in sent[-1]
+
+
+def test_main_loads_rules_before_saving_anything(monkeypatch):
+    # 저장 뒤에 죽으면 재실행해도 그 거래는 '신규'가 아니라 급매·요약 줄이 영영 사라진다.
+    import pytest
+    saved = []
+
+    def boom(client):
+        raise RuntimeError("supabase 5xx")
+
+    with pytest.raises(RuntimeError):
+        _run_main(monkeypatch, load_alert_rules=boom, upsert_records=lambda c, t, r: saved.append(t))
+    assert saved == []
+
+
+def test_main_watchlist_failure_still_sends_summary(monkeypatch):
+    import pytest
+    for name in ("evaluate_watched_deals", "format_watched_section"):
+        def boom(*a, **k):
+            raise ValueError("bad area")
+        code, sent = _run_main(monkeypatch, **{name: boom})
+        assert code == 0
+        assert sent[-1].startswith("⚠️ 알림 단계 실패: 관심단지"), name
+
+
+def test_main_reports_geupmae_send_failure(monkeypatch):
+    sent = []
+
+    def flaky_send(**kw):
+        if "급매 조사 신호" in kw["text"]:
+            raise RuntimeError("429 Too Many Requests")
+        sent.append(kw["text"])
+
+    code, _ = _run_main(monkeypatch, send_telegram=flaky_send)
+
+    assert code == 0
+    assert sent[-1].startswith("⚠️ 알림 단계 실패: 급매 발송 1건")
+
+
+def test_main_summary_send_failure_exits_nonzero(monkeypatch):
+    # 요약은 유일한 하트비트 — 실패를 0으로 끝내면 텔레그램이 고장 나도 어떤 감시도 울리지 않는다.
+    def send(**kw):
+        if "일일 모니터링 보고" in kw["text"]:
+            raise RuntimeError("403 bot was kicked")
+
+    code, _ = _run_main(monkeypatch, send_telegram=send)
+
+    assert code == 1
+
+
+def test_main_upsert_failure_is_not_counted_as_new(monkeypatch):
+    import pytest
+
+    def fake_collect(key, months, *, persist):
+        with pytest.raises(RuntimeError):
+            persist("sale_records", [_REC])
+        return [_REC], [], False, []
+
+    def boom(client, table, recs):
+        raise RuntimeError("upsert 5xx")
+
+    code, sent = _run_main(monkeypatch, collect_records=fake_collect, upsert_records=boom)
+
+    assert "(신규 0건)" in sent[-1]
+    assert "관심단지 새 거래" not in sent[-1]
+    assert not any("급매 조사 신호" in t for t in sent)
+
+
+def test_main_identifies_new_records_before_saving(monkeypatch):
+    calls = []
+    _run_main(monkeypatch,
+              find_new_records=lambda c, t, r: calls.append("find") or r,
+              upsert_records=lambda c, t, r: calls.append("upsert"))
+    assert calls == ["find", "upsert"]
+
+
+def test_main_alerts_only_on_new_sales(monkeypatch):
+    old = _REC | {"id": "old"}
+
+    def fake_collect(key, months, *, persist):
+        persist("sale_records", [old, _REC])
+        return [old, _REC], [], False, []
+
+    code, sent = _run_main(
+        monkeypatch, collect_records=fake_collect,
+        find_new_records=lambda c, t, recs: [r for r in recs if r["id"] != "old"],
+        load_alert_rules=lambda c: [_RULE | {"max_price_만원": 200000}],
+        query_median_jeonse_deposit=lambda client, **kw: (None, 0))
+
+    assert "🏠 관심단지 새 거래 1건" in sent[-1]
+    assert sum("급매 조사 신호" in t for t in sent) == 1
+    assert sum("매매가 임계값 도달" in t for t in sent) == 1
+
+
+def test_find_new_records_drops_ids_already_in_db():
+    from unittest.mock import MagicMock
+    from collector import find_new_records
+
+    client = MagicMock()
+    client.table.return_value.select.return_value.in_.return_value.execute.return_value.data = [{"id": "x"}]
+
+    assert [r["id"] for r in find_new_records(client, "sale_records", [{"id": "x"}, {"id": "y"}])] == ["y"]
+
+
+def test_district_codes_match_sql_seed():
+    # 한 곳만 빠지면 v_complexes.sgg_name이 NULL이 돼 /rem-trend 구별 블록에서 그 구가 조용히 빠진다.
+    import re
+    from pathlib import Path
+    sql_dir = Path(__file__).parent.parent / "sql"
+    sql = "".join((sql_dir / f).read_text() for f in ("004_districts_and_sgg_name.sql", "009_district_bundang.sql"))
+
+    assert set(re.findall(r"\('(\d{5})',\s*'", sql)) == {cd for cd, _ in DISTRICT_LAWD_CDS}
+
+
+def test_mark_failure_after_send_counts_as_sent(monkeypatch):
+    # 메시지는 이미 나갔다 — '발송 실패'로 세면 요약이 사실과 반대로 읽힌다.
+    collector, sent, _ = _patch_io(monkeypatch)
+
+    def boom(client, **kw):
+        raise RuntimeError("insert 5xx")
+
+    monkeypatch.setattr(collector, "mark_alert_sent", boom)
+
+    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (1, 0)
+    assert len(sent) == 1

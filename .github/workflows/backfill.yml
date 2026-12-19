@@ -17,13 +17,24 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: rem-db
+  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — schedule이 취소되면 healthcheck가 경보한다.
+  queue: max
+
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 10개 구 × 19개월 전체 재백필은 페이지 수만큼 호출이 늘어 30분을 넘는다. 구·월 단위 점진 저장이라 끊겨도 받은 만큼은 남는다.
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
@@ -44,11 +55,11 @@ jobs:
           LAWD: ${{ inputs.lawd }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          ARGS="--months $MONTHS"
+          args=(--months "$MONTHS")
           if [ -n "$LAWD" ]; then
-            ARGS="$ARGS --lawd $LAWD"
+            args+=(--lawd "$LAWD")
           fi
           if [ "$DRY_RUN" = "true" ]; then
-            ARGS="$ARGS --dry-run"
+            args+=(--dry-run)
           fi
-          python scripts/backfill.py $ARGS
+          python scripts/backfill.py "${args[@]}"

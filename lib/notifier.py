@@ -159,6 +159,7 @@ def format_summary_message(
     jeonse_alerts_sent: int,
     geupmae_alerts_sent: int = 0,
     watched_section: str = "",
+    has_warning: bool = False,
 ) -> str:
     """배치 실행 결과 요약 메시지.
 
@@ -178,6 +179,7 @@ def format_summary_message(
         jeonse_alerts_sent: 전세가율 알림 발송 건수
         geupmae_alerts_sent: 급매(자기 시세 −8% 이하) 알림 발송 건수
         watched_section: format_watched_section 결과. 비어 있지 않으면 끝에 붙인다
+        has_warning: 호출자가 ⚠️ 머리말을 붙이는 날이면 True — '특이사항 없음'을 뺀다
 
     Returns:
         텔레그램에 그대로 보낼 수 있는 단일 문자열.
@@ -197,7 +199,7 @@ def format_summary_message(
         f"   • 전세가율 임계값  {jeonse_alerts_sent}건 발송",
         f"   • 급매  {geupmae_alerts_sent}건 발송",
     ]
-    if total_alerts == 0 and not watched_section:
+    if total_alerts == 0 and not watched_section and not has_warning:
         lines.append("")
         lines.append("✅ 특이사항 없음")
     if watched_section:
@@ -209,14 +211,18 @@ def format_summary_message(
 def send_telegram(*, token: str, chat_id: str, text: str) -> None:
     """텔레그램 봇 메시지 전송. 실패 시 RuntimeError."""
     url = TELEGRAM_API.format(token=token)
-    resp = requests.post(
-        url,
-        json={
-            "chat_id": chat_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        },
-        timeout=15,
-    )
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        # 연결 오류 문자열에 토큰이 든 URL이 실린다 — 원 예외는 체인에서도 끊는다.
+        raise RuntimeError(f"텔레그램 연결 실패: {str(e).replace(token, '[REDACTED]')}") from None
     if resp.status_code != 200:
         raise RuntimeError(f"텔레그램 발송 실패 ({resp.status_code}): {resp.text[:200]}")

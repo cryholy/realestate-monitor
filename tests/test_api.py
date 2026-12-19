@@ -184,3 +184,66 @@ def test_fetch_rents_calls_endpoint(mock_get, rent_xml):
     url = args[0]
     assert "getRTMSDataSvcAptRent" in url
     assert len(records) == 3
+
+
+def _item(price="100,000", area="84.97", floor=1):
+    return (f"<item><aptSeq>A</aptSeq><dealYear>2026</dealYear><dealMonth>12</dealMonth><dealDay>1</dealDay>"
+            f"<dealAmount>{price}</dealAmount><excluUseAr>{area}</excluUseAr><floor>{floor}</floor></item>")
+
+
+def _xml(items, total):
+    return ("<response><header><resultCode>000</resultCode></header><body><items>"
+            + "".join(items) + f"</items><totalCount>{total}</totalCount></body></response>")
+
+
+@patch("lib.api._http_get")
+def test_fetch_follows_pages_up_to_total_count(mock_get):
+    # 한 구·한 달이 1,000건을 넘으면 2페이지부터가 조용히 버려졌다(강남 전월세 월 1,800건).
+    mock_get.side_effect = lambda url, params: _xml(
+        [_item(floor=i) for i in range(1000 if params["pageNo"] == 1 else 500)], 1500)
+
+    records = fetch_sales(lawd_cd="11680", ymd="202612", service_key="K")
+
+    assert len(records) == 1500
+    assert [c.args[1]["pageNo"] for c in mock_get.call_args_list] == [1, 2]
+
+
+@patch("lib.api._http_get")
+def test_fetch_raises_when_pages_fall_short_of_total(mock_get):
+    mock_get.side_effect = lambda url, params: _xml(
+        [_item(floor=i) for i in range(3 if params["pageNo"] == 1 else 0)], 5)
+
+    with pytest.raises(RuntimeError, match="totalCount"):
+        fetch_sales(lawd_cd="11680", ymd="202612", service_key="K")
+
+
+def test_parse_drops_records_without_price_or_valid_area():
+    # 값이 비어 0으로 저장되면 정상매물 중위값을 끌어내리고 '0㎡' 비교 그룹을 만든다.
+    items = [_item(), _item(price=""), _item(area="NaN"), _item(area="1e999"), _item(area="-")]
+
+    assert len(parse_xml(_xml(items, 5), kind="sale")) == 1
+
+
+@patch("lib.api._http_get")
+def test_fetch_counts_dropped_items_toward_total(mock_get):
+    mock_get.return_value = _xml([_item(), _item(price="")], 2)
+
+    assert len(fetch_sales(lawd_cd="11680", ymd="202612", service_key="K")) == 1
+
+
+@patch("lib.api._http_get")
+def test_fetch_raises_when_every_item_is_unstorable(mock_get):
+    # 필드 이름이 바뀌면 전 item이 걸러져 '0건 성공'이 된다 — 건수 대조로는 안 잡혀 따로 막는다.
+    mock_get.return_value = _xml([_item(price="") for _ in range(3)], 3)
+
+    with pytest.raises(RuntimeError, match="저장 불가"):
+        fetch_sales(lawd_cd="11680", ymd="202612", service_key="K")
+
+
+def test_parse_rent_drops_records_without_area_or_amount():
+    def rent(deposit, rent_, area):
+        return (f"<item><aptSeq>A</aptSeq><dealYear>2026</dealYear><dealMonth>12</dealMonth><dealDay>1</dealDay>"
+                f"<deposit>{deposit}</deposit><monthlyRent>{rent_}</monthlyRent><excluUseAr>{area}</excluUseAr></item>")
+    items = [rent("50,000", "0", "84.9"), rent("0", "150", "59.9"), rent("", "0", "84.9"), rent("50,000", "0", "-")]
+
+    assert len(parse_xml(_xml(items, 4), kind="rent")) == 2

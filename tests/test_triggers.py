@@ -240,3 +240,12 @@ def test_dev_pct_display_never_crosses_label_threshold():
     assert (labels[91999].label, labels[91999].dev_pct) == ("geupmae", -8.0)
     assert (labels[102999].label, labels[102999].dev_pct) == ("avg", 2.9)
     assert (labels[103000].label, labels[103000].dev_pct) == ("high", 3.0)
+
+
+def test_jeonse_ratio_skips_any_rules():
+    # 'any'는 단지 전체 평형을 한 중위값으로 묶어, 매매·전세의 평형 구성이 다르면 비율이 무의미하다.
+    rule = {"id": "r1", "apt_seq": "A", "size_label": "any", "min_jeonse_ratio": 0.1,
+            "enabled": True, "display_name": "X"}
+
+    assert evaluate_jeonse_ratio(rules=[rule], median_sale_fn=lambda **kw: (200000, 8),
+                                 median_jeonse_fn=lambda **kw: (150000, 14), today="2026-12-19") == []

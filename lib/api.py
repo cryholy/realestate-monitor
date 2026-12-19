@@ -1,5 +1,7 @@
 """국토교통부 실거래가 API 클라이언트 (매매 + 전월세)."""
 import hashlib
+import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -9,6 +11,8 @@ from typing import Optional
 import requests
 
 from lib.matcher import compute_size_label
+
+logger = logging.getLogger(__name__)
 
 # serviceKey 값(인코딩/비인코딩 모두)을 로그·예외에서 마스킹. GH secret 마스킹은
 # %2B/%2F/%3D로 인코딩된 키를 놓치므로 파이썬 레벨에서 직접 제거한다.
@@ -51,9 +55,10 @@ def _float_or_none(s: str) -> Optional[float]:
     if not s:
         return None
     try:
-        return float(s)
+        v = float(s)
     except ValueError:
         return None
+    return v if math.isfinite(v) else None
 
 
 def _ymd_or_none(year: str, month: str, day: str) -> Optional[str]:
@@ -155,7 +160,7 @@ def _parse_rent_item(item: ET.Element) -> dict:
 
 
 def parse_xml(xml_text: str, kind: str) -> list[dict]:
-    """국토부 API 응답 파싱.
+    """국토부 API 응답 파싱 → 저장 가능한 record만.
 
     kind: 'sale' | 'rent'
 
@@ -164,6 +169,18 @@ def parse_xml(xml_text: str, kind: str) -> list[dict]:
     - 서비스 에러 (resultCode != 0) → RuntimeError
     - XML parse 실패 → ValueError
     """
+    return _parse_page(xml_text, kind)[0]
+
+
+def _is_storable(r: dict, kind: str) -> bool:
+    # 날짜는 NOT NULL, 가격·면적 0은 결측 fallback이라 중위값·면적 그룹을 오염시킨다.
+    if kind == "sale":
+        return bool(r["deal_date"]) and r["price_만원"] > 0 and r["area"] > 0
+    return bool(r["contract_date"]) and r["area"] > 0 and (r["deposit_만원"] > 0 or r["monthly_rent_만원"] > 0)
+
+
+def _parse_page(xml_text: str, kind: str) -> tuple[list[dict], int, Optional[int]]:
+    """(저장 가능한 record, 응답 item 수, totalCount). item 수는 걸러내기 전 값이다."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as e:
@@ -185,15 +202,17 @@ def parse_xml(xml_text: str, kind: str) -> list[dict]:
 
     if kind == "sale":
         parser = _parse_sale_item
-        date_field = "deal_date"
     elif kind == "rent":
         parser = _parse_rent_item
-        date_field = "contract_date"
     else:
         raise ValueError(f"알 수 없는 kind: {kind}")
 
-    # date 파싱 실패한 record는 DB INSERT 불가 (NOT NULL) → 필터링
-    return [r for r in (parser(item) for item in root.findall(".//item")) if r.get(date_field)]
+    items = root.findall(".//item")
+    records = [r for r in (parser(item) for item in items) if _is_storable(r, kind)]
+    if len(records) < len(items):
+        logger.warning("%s 응답 %d건 중 %d건 제외(날짜·가격·면적 결측)", kind, len(items), len(items) - len(records))
+    total = _int_or_none(root.findtext(".//totalCount") or "")
+    return records, len(items), total
 
 
 def make_record_id(record: dict, kind: str) -> str:
@@ -238,25 +257,33 @@ def _http_get(url: str, params: dict) -> str:
     raise RuntimeError(_mask_service_key(f"API 호출 실패 ({len(delays)}회 시도): {url} — {last_exc}"))
 
 
+PAGE_SIZE = 1000
+
+
+def _fetch_all_pages(url: str, *, lawd_cd: str, ymd: str, service_key: str, kind: str) -> list[dict]:
+    """totalCount까지 페이지를 이어 받는다. 받은 item 수가 totalCount와 다르면 RuntimeError."""
+    records: list[dict] = []
+    fetched, page = 0, 1
+    while True:
+        params = {"serviceKey": service_key, "LAWD_CD": lawd_cd, "DEAL_YMD": ymd,
+                  "numOfRows": PAGE_SIZE, "pageNo": page}
+        page_records, n_items, total = _parse_page(_http_get(url, params), kind)
+        if n_items and not page_records:
+            # 건수 대조는 걸러내기 전 item 수라 통과한다 — 전부 걸러졌으면 필드 이름이 바뀐 것이다.
+            raise RuntimeError(f"응답 item {n_items}건이 전부 저장 불가 lawd={lawd_cd} ymd={ymd} — 필드 변경 의심")
+        records.extend(page_records)
+        fetched += n_items
+        if total is None or fetched >= total or n_items == 0:
+            break
+        page += 1
+    if total is not None and fetched != total:
+        raise RuntimeError(f"페이지 수집 불일치 lawd={lawd_cd} ymd={ymd}: 받은 {fetched}건 ≠ totalCount {total}")
+    return records
+
+
 def fetch_sales(*, lawd_cd: str, ymd: str, service_key: str) -> list[dict]:
-    params = {
-        "serviceKey": service_key,
-        "LAWD_CD": lawd_cd,
-        "DEAL_YMD": ymd,
-        "numOfRows": 1000,
-        "pageNo": 1,
-    }
-    xml_text = _http_get(SALE_ENDPOINT, params)
-    return parse_xml(xml_text, kind="sale")
+    return _fetch_all_pages(SALE_ENDPOINT, lawd_cd=lawd_cd, ymd=ymd, service_key=service_key, kind="sale")
 
 
 def fetch_rents(*, lawd_cd: str, ymd: str, service_key: str) -> list[dict]:
-    params = {
-        "serviceKey": service_key,
-        "LAWD_CD": lawd_cd,
-        "DEAL_YMD": ymd,
-        "numOfRows": 1000,
-        "pageNo": 1,
-    }
-    xml_text = _http_get(RENT_ENDPOINT, params)
-    return parse_xml(xml_text, kind="rent")
+    return _fetch_all_pages(RENT_ENDPOINT, lawd_cd=lawd_cd, ymd=ymd, service_key=service_key, kind="rent")
