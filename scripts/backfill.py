@@ -4,6 +4,7 @@
   python3.11 scripts/backfill.py --months 12
   python3.11 scripts/backfill.py --months 19 --lawd 41135   # 새로 넣은 구만
   python3.11 scripts/backfill.py --months 12 --dry-run
+  python3.11 scripts/backfill.py --months 8 --skip-recent 2   # 주간 재수집(recollect.yml)
 """
 import argparse
 import logging
@@ -39,6 +40,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--months", type=int, default=12, help="백필 개월 수")
     parser.add_argument("--lawd", default="", help="대상 구 LAWD_CD, 쉼표 구분 (비우면 전체)")
+    parser.add_argument("--skip-recent", type=int, default=0,
+                        help="최근 N개월(이번 달 포함)은 건너뜀 — 일일 수집 창을 먼저 채워 새 거래 알림을 삼키지 않게")
     parser.add_argument("--dry-run", action="store_true", help="DB UPSERT 안 함")
     args = parser.parse_args()
 
@@ -77,7 +80,8 @@ def main() -> int:
     logger.info("백필 시작: %d개월 × %d개 구(%s) × 매매·전세",
                 args.months, len(districts), ", ".join(name for _, name in districts))
     sales, rents, aborted, failures = collect_records(
-        service_key, args.months, districts=districts, persist=None if args.dry_run else persist)
+        service_key, args.months, districts=districts, persist=None if args.dry_run else persist,
+        skip_recent=args.skip_recent)
     logger.info("수집: 매매 %d건, 전세 %d건", len(sales), len(rents))
     if aborted:
         logger.error("서킷 브레이커로 조기 종료 — 아래 실패 목록 밖의 구·월도 시도하지 못했다. "

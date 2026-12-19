@@ -1,0 +1,44 @@
+name: realestate_monitor weekly recollect
+
+# 일일 수집은 최근 2개월만 다시 받아, 그보다 늦은 신고·정정·해제와 그날 실패한 배치가 영구히 빠진다
+# (2026-12 재백필에서 매매 1,417건·전월세 수만 건 누락 확인). 매주 3~8개월 전을 알림 없이 다시 저장한다.
+on:
+  schedule:
+    - cron: "47 20 * * 6"   # 토 20:47 UTC = 일 05:47 KST. 실제 실행은 GitHub 지연으로 몇 시간 늦다.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rem-db
+  queue: max
+
+jobs:
+  recollect:
+    runs-on: ubuntu-latest
+    # 10개 구 × 6개월, 재백필 실측 기준 약 35분.
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 최근 2개월은 monitor가 맡는다 — 여기서 먼저 넣으면 그 거래가 신규로 안 잡혀 급매·요약 줄이 빠진다.
+      - name: Run recollect
+        env:
+          MOLIT_SERVICE_KEY: ${{ secrets.MOLIT_SERVICE_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python scripts/backfill.py --months 8 --skip-recent 2

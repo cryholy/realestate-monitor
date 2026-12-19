@@ -119,6 +119,7 @@ def collect_records(
     *,
     persist=None,
     districts=None,
+    skip_recent: int = 0,
     max_consecutive_failures: int = 3,
     fetch_sales=fetch_sales,
     fetch_rents=fetch_rents,
@@ -127,6 +128,7 @@ def collect_records(
     """대상 구 × 매매·전월세 × N개월 수집. 각 record에 id 부착.
 
     districts: 선택. [(lawd_cd, 이름)] — None이면 DISTRICT_LAWD_CDS 전체. 새 구 백필용.
+    skip_recent: 최근 N개월(이번 달 포함)은 건너뛴다. 주간 재수집이 일일 수집 창을 건드리지 않게 할 때 쓴다.
 
     persist: 선택. callable(table_name, records) — 구 단위로 즉시 호출돼 점진 저장한다.
              None이면 누적만 하고 저장은 호출자 몫. persist가 던지는 예외는 구 단위로
@@ -144,7 +146,7 @@ def collect_records(
     consecutive_failures = 0
     aborted = False
 
-    for ymd in ymd_list(months):
+    for ymd in ymd_list(months)[skip_recent:]:
         if aborted:
             break
         for lawd_cd, district_name in (DISTRICT_LAWD_CDS if districts is None else districts):

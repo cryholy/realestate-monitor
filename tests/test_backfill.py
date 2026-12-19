@@ -25,7 +25,7 @@ def test_backfill_saves_per_district_and_exits_nonzero_on_failures(monkeypatch):
     import scripts.backfill as backfill
     saved = []
 
-    def fake_collect(service_key, months, *, districts, persist):
+    def fake_collect(service_key, months, *, districts, persist, skip_recent):
         persist("sale_records", [{"id": "a"}])
         return [], [], False, ["전월세 분당구 202605"]
 
@@ -51,8 +51,28 @@ def test_backfill_abort_asks_for_full_rerun(monkeypatch, caplog):
     monkeypatch.setattr(backfill, "load_dotenv", lambda *a, **k: None)
     monkeypatch.setattr(backfill, "get_client", lambda url, key: object())
     monkeypatch.setattr(backfill, "collect_records",
-                        lambda key, months, *, districts, persist: ([], [], True, ["매매 성동구 202612"]))
+                        lambda key, months, *, districts, persist, skip_recent: ([], [], True, ["매매 성동구 202612"]))
     monkeypatch.setattr(sys, "argv", ["backfill.py", "--months", "3"])
 
     assert backfill.main() == 1
     assert "같은 인자로 전체를 다시" in caplog.text
+
+
+def test_backfill_passes_skip_recent(monkeypatch):
+    import sys
+    import scripts.backfill as backfill
+    got = {}
+
+    def fake_collect(service_key, months, *, districts, persist, skip_recent):
+        got.update(months=months, skip_recent=skip_recent)
+        return [], [], False, []
+
+    for k in ("MOLIT_SERVICE_KEY", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
+        monkeypatch.setenv(k, "x")
+    monkeypatch.setattr(backfill, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(backfill, "get_client", lambda url, key: object())
+    monkeypatch.setattr(backfill, "collect_records", fake_collect)
+    monkeypatch.setattr(sys, "argv", ["backfill.py", "--months", "8", "--skip-recent", "2"])
+
+    assert backfill.main() == 0
+    assert got == {"months": 8, "skip_recent": 2}

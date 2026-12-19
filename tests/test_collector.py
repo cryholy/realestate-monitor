@@ -435,3 +435,18 @@ def test_mark_failure_after_send_counts_as_sent(monkeypatch):
 
     assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (1, 0)
     assert len(sent) == 1
+
+
+def test_collect_records_can_skip_recent_months():
+    # 주간 재수집은 최근 2개월(일일 수집 창)을 건너뛴다 — 먼저 넣으면 오늘 새 거래가 신규로 안 잡혀 알림이 빠진다.
+    from collector import ymd_list
+    seen = []
+
+    def fetch(*, lawd_cd, ymd, service_key):
+        seen.append(ymd)
+        return []
+
+    collect_records("KEY", 3, skip_recent=2, districts=[("11200", "성동구")],
+                    fetch_sales=fetch, fetch_rents=fetch, sleep=lambda s: None)
+
+    assert set(seen) == {ymd_list(3)[2]}
