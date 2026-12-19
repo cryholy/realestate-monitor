@@ -33,7 +33,7 @@ def test_aborts_after_consecutive_district_failures():
 
     assert aborted is True
     assert sales == [] and rents == []
-    # 9개 구 전부가 아니라 연속 3개 구에서 멈춰야 한다.
+    # 대상 구 전부가 아니라 연속 3개 구에서 멈춰야 한다.
     assert len(set(attempted)) == 3
 
 
@@ -250,3 +250,28 @@ def test_main_alert_stage_failure_still_sends_summary_with_warning(monkeypatch):
     summary = sent[-1]
     assert summary.startswith("⚠️ 알림 단계 실패: 급매")
     assert "🔴 단지A 84" in summary
+
+
+def test_collects_only_given_districts():
+    # 새 구 백필이 기존 구까지 다시 받지 않도록 대상 구를 좁힐 수 있어야 한다.
+    attempted = []
+
+    def fetch(*, lawd_cd, ymd, service_key):
+        attempted.append((lawd_cd, ymd))
+        return [_sale(lawd_cd)]
+
+    sales, rents, aborted = collect_records(
+        "KEY", months=2,
+        districts=[("41135", "분당구")],
+        fetch_sales=fetch, fetch_rents=lambda **_: [],
+        sleep=lambda *_: None,
+    )
+
+    assert aborted is False
+    assert {cd for cd, _ in attempted} == {"41135"}
+    assert len(attempted) == 2          # 2개월 × 1개 구
+    assert len(sales) == 2
+
+
+def test_bundang_is_a_collection_target():
+    assert ("41135", "분당구") in DISTRICT_LAWD_CDS

@@ -1,12 +1,12 @@
 ---
-description: realestate-monitor 온디맨드 트렌드 판독 (서울 9구 + 관심단지, 신호만). telegram 인자로 텔레그램 발송.
+description: realestate-monitor 온디맨드 트렌드 판독 (서울 9구·분당 + 관심단지, 신호만). telegram 인자로 텔레그램 발송.
 argument-hint: "[telegram]"
 allowed-tools: mcp__plugin_supabase_supabase__execute_sql, Bash(curl:*), Bash(cd:*), Bash(wc:*), Bash(python3:*), Read
 ---
 
 # /rem-trend — 온디맨드 트렌드 판독
 
-서울 9개 구 실거래 + 관심단지(alert_rules)의 시장 판독문을 생성한다. **신호만 제시(중립), 판정 없음.**
+서울 9개 구·분당 실거래 + 관심단지(alert_rules)의 시장 판독문을 생성한다. **신호만 제시(중립), 판정 없음.**
 정체성: **"잘 사기(안 비싸게·강한 걸로·칼 피해서) 도구"이지 사이클 타이밍 신탁이 아니다.**
 
 사용자 입력: `$ARGUMENTS` (`telegram` 포함 시 텔레그램 발송, 아니면 터미널만)
@@ -39,7 +39,7 @@ FROM paired JOIN districts d ON paired.sgg_cd=d.sgg_cd
 GROUP BY d.name ORDER BY 변화_pct DESC;
 ```
 
-### 블록 ② 거래량 (9구 합산 월별 매매, 최근 13개월)
+### 블록 ② 거래량 (9구+분당 합산 월별 매매, 최근 13개월)
 ```sql
 SELECT to_char(DATE_TRUNC('month', deal_date),'YYYY-MM') AS 월, COUNT(*) AS 매매
 FROM sale_records
@@ -150,7 +150,7 @@ SELECT MAX(deal_date) AS 최신거래, (CURRENT_DATE - MAX(deal_date)) AS 경과
 두꺼움  {구 .xx{↑↓→} · …}
 얇음    {구 .xx{↑↓→} · …}
 
-📉 거래량 (9구 월 매매)
+📉 거래량 (9구+분당 월 매매)
 {저점 →반등 →최근(신고지연) 서사} · 국면: {정상/둔화(전환의심)}
 
 ⚠ 14개월 데이터 — 국면·급매/고가는 읽어도 사이클(절대 고점/저점)은 못 봄.
@@ -181,6 +181,6 @@ curl -sS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
 
 ## 검증 기준 (골든)
 `realestate_monitor/docs/rem-trend-golden-2026-07-31.md` 대비:
-- **계층 1(구조·날짜 무관)**: ①~④ 무에러 + 기대 컬럼 + 항상 출력분(① 9행, ④ 후보 N행, ⑤ 신호, 고정 문구).
+- **계층 1(구조·날짜 무관)**: ①~④ 무에러 + 기대 컬럼 + 항상 출력분(① 10행(9구+분당), ④ 후보 N행, ⑤ 신호, 고정 문구).
 - **계층 2(신호 로직·날짜 무관)**: 같은 날 재호출이면 골든 숫자·신호 라벨 재현. 다른 날이면 창 이동으로 숫자는 달라지므로 ⑤ 신호 산출 **로직** 일치만 확인.
 - 천장: ①~④ SQL 수치 정확성은 못 잡음 → 스냅샷일 1회 수기 크로스체크(범위 밖 명시).

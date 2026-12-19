@@ -55,6 +55,7 @@ DISTRICT_LAWD_CDS = [
     ("11170", "용산구"),
     ("11590", "동작구"),
     ("11740", "강동구"),
+    ("41135", "분당구"),
 ]
 
 logger = logging.getLogger("collector")
@@ -117,12 +118,15 @@ def collect_records(
     months: int,
     *,
     persist=None,
+    districts=None,
     max_consecutive_failures: int = 3,
     fetch_sales=fetch_sales,
     fetch_rents=fetch_rents,
     sleep=time.sleep,
 ) -> tuple[list[dict], list[dict], bool]:
-    """9개 구 × 매매·전월세 × N개월 수집. 각 record에 id 부착.
+    """대상 구 × 매매·전월세 × N개월 수집. 각 record에 id 부착.
+
+    districts: 선택. [(lawd_cd, 이름)] — None이면 DISTRICT_LAWD_CDS 전체. 새 구 백필용.
 
     persist: 선택. callable(table_name, records) — 구 단위로 즉시 호출돼 점진 저장한다.
              None이면 누적만 하고 저장은 호출자 몫. persist가 던지는 예외는 구 단위로
@@ -140,7 +144,7 @@ def collect_records(
     for ymd in ymd_list(months):
         if aborted:
             break
-        for lawd_cd, district_name in DISTRICT_LAWD_CDS:
+        for lawd_cd, district_name in (DISTRICT_LAWD_CDS if districts is None else districts):
             sale_batch, sale_ok = _fetch_batch(
                 fetch_sales, "sale", lawd_cd=lawd_cd, ymd=ymd, service_key=service_key)
             rent_batch, rent_ok = _fetch_batch(

@@ -1,6 +1,6 @@
 # realestate_monitor
 
-서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동) 아파트 매매·전월세 거래를 매일 Supabase에 누적하고, 관심단지 거래를 텔레그램으로 알린다 — 자기 시세 대비 −8% 이하 정상매물은 급매 조사 신호로 따로 보내고, 관심단지 새 거래는 매일 요약 끝에 한 줄씩 붙인다(설계: `docs/2026-12-19-watchlist-alert-design.md`). 룰별 가격선(`max_price_만원`)·전세가율 임계값 알림도 남아 있다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
+서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동)와 성남 분당구 아파트 매매·전월세 거래를 매일 Supabase에 누적하고, 관심단지 거래를 텔레그램으로 알린다 — 자기 시세 대비 −8% 이하 정상매물은 급매 조사 신호로 따로 보내고, 관심단지 새 거래는 매일 요약 끝에 한 줄씩 붙인다(설계: `docs/2026-12-19-watchlist-alert-design.md`). 룰별 가격선(`max_price_만원`)·전세가율 임계값 알림도 남아 있다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
 
 ## 인프라
 
@@ -39,6 +39,7 @@ Studio → SQL Editor에서 **반드시 아래 순서대로** 실행 (006은 004
 - `sql/006_security_phase_b_rls.sql` — 전 테이블 RLS 활성화 + service_role 정책
 - `sql/007_cancel_filter_and_any_size.sql` — 매매 median RPC/MV를 취소거래 제외 + `size_label='any'` 지원으로 대체 (005의 search_path·REVOKE, 004의 sgg_name을 재명시해 유지)
 - `sql/008_watch_reference.sql` — 관심단지 급매 알림·일일 요약용 기준 통계 RPC `watch_reference` (없으면 모든 관심단지 거래가 `기준 조회 실패`로 나오고 급매 알림이 울리지 않음)
+- `sql/009_district_bundang.sql` — `districts`에 분당구(41135) 추가 (`collector.py`의 `DISTRICT_LAWD_CDS`와 짝)
 
 또는 Supabase MCP 자동 적용.
 
@@ -54,8 +55,10 @@ python3.11 -m pip install --user -r requirements.txt
 
 ```bash
 python3.11 scripts/backfill.py --months 12
-# ~5분 소요, 9개 구 × 12개월 × 매매·전세 = 216 API 호출
+# ~5분 소요, 10개 구 × 12개월 × 매매·전세 = 240 API 호출
 ```
+
+로컬 Python이 TLS 프록시에 막히는 환경에서는 Actions의 `backfill.yml`을 수동 실행한다. 구를 새로 넣을 때는 `lawd`에 그 구 코드만 넣어 기존 구를 다시 받지 않는다 (예: `gh workflow run backfill.yml -f months=19 -f lawd=41135`).
 
 ### 6. 관심 매물 등록 (Supabase Studio)
 

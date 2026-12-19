@@ -1,0 +1,54 @@
+name: realestate_monitor backfill
+
+# 수집 대상에 구를 새로 넣을 때 과거 거래를 한 번 채우는 수동 작업. 로컬 Python은 TLS 프록시에 막혀 Actions에서 돈다.
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: "백필 개월 수 (이번 달 포함)"
+        type: number
+        default: 19
+      lawd:
+        description: "대상 구 LAWD_CD, 쉼표 구분 (비우면 전체)"
+        type: string
+        default: ""
+      dry_run:
+        description: "dry-run mode (no DB upsert)"
+        type: boolean
+        default: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run backfill
+        env:
+          MOLIT_SERVICE_KEY: ${{ secrets.MOLIT_SERVICE_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MONTHS: ${{ inputs.months }}
+          LAWD: ${{ inputs.lawd }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS="--months $MONTHS"
+          if [ -n "$LAWD" ]; then
+            ARGS="$ARGS --lawd $LAWD"
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          python scripts/backfill.py $ARGS
