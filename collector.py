@@ -100,9 +100,17 @@ def ymd_list(months_back: int) -> list[str]:
     return out
 
 
+_LABEL = {"sale": "매매", "rent": "전월세"}
+
+
+def _failure_label(kind, district_name, ymd, *, save=False) -> str:
+    # 요약에 보이는 문자열이면서 끝 재시도가 복구분을 지울 때 찾는 키다 — 만드는 곳을 하나로 둔다.
+    return f"{_LABEL[kind]}{' 저장' if save else ''} {district_name} {ymd}"
+
+
 def _fetch_batch(fetch_fn, kind, *, lawd_cd, ymd, service_key) -> tuple[list[dict], bool]:
     """단일 구·단일 종류 fetch. (records, ok) 반환. 실패는 로깅하고 ([], False)."""
-    label = "매매" if kind == "sale" else "전월세"
+    label = _LABEL[kind]
     try:
         batch = list(fetch_fn(lawd_cd=lawd_cd, ymd=ymd, service_key=service_key))
         for r in batch:
@@ -124,21 +132,23 @@ def collect_records(
     fetch_sales=fetch_sales,
     fetch_rents=fetch_rents,
     sleep=time.sleep,
+    clock=time.monotonic,
 ) -> tuple[list[dict], list[dict], bool, list[str]]:
     """대상 구 × 매매·전월세 × N개월 수집. 각 record에 id 부착.
 
     districts: 선택. [(lawd_cd, 이름)] — None이면 DISTRICT_LAWD_CDS 전체. 새 구 백필용.
     skip_recent: 최근 N개월(이번 달 포함)은 건너뛴다. 주간 재수집이 일일 수집 창을 건드리지 않게 할 때 쓴다.
 
-    persist: 선택. callable(table_name, records) — 구 단위로 즉시 호출돼 점진 저장한다.
+    persist: 선택. callable(table_name, records) — 구 단위로 즉시(끝 재시도 복구분은 복구 때) 호출돼 점진 저장한다.
              None이면 누적만 하고 저장은 호출자 몫. persist가 던지는 예외는 구 단위로
              격리(로그 후 계속)해 한 배치 실패가 나머지 구·요약 하트비트를 죽이지 않게 한다.
     max_consecutive_failures: 연속으로 이만큼의 구가 통째로(매매·전월세 모두) 실패하면
              외부 API 다운으로 보고 조기 종료한다. cron 타임아웃 누적을 막는 서킷 브레이커.
 
     Returns: (sales, rents, aborted, failures) — aborted=True면 서킷 브레이커로 조기 종료.
-             failures는 실패한 배치 목록('전월세 강남구 202612', '매매 저장 성동구 202612').
-             fetch 실패는 루프 끝에서 한 번 더 받고(서킷 브레이커 종료 시 제외), 그래도 실패한 것만 남는다.
+             failures는 실패한 배치(종류×구×월) 목록('전월세 강남구 202612', '매매 저장 성동구 202612').
+             fetch 실패는 원인과 무관하게 루프 끝에서 RETRY_PASS_BUDGET초 안에서 한 번 더 받는다
+             (서킷 브레이커 종료 시 생략). 다시 실패했거나 예산이 다해 못 받은 것만 남는다.
              서킷 브레이커가 안 켜지는 부분 실패(한 구·한 종류)를 요약에 드러내는 데 쓴다.
     """
     sales: list[dict] = []
@@ -161,10 +171,10 @@ def collect_records(
             rents.extend(rent_batch)
             for kind, ok in (("sale", sale_ok), ("rent", rent_ok)):
                 if not ok:
-                    failures.append(f"{_LABEL[kind]} {district_name} {ymd}")
+                    failures.append(_failure_label(kind, district_name, ymd))
                     retry_queue.append((kind, lawd_cd, district_name, ymd))
             if persist is not None:
-                for table, label, batch in (("sale_records", "매매", sale_batch), ("rent_records", "전월세", rent_batch)):
+                for table, kind, batch in (("sale_records", "sale", sale_batch), ("rent_records", "rent", rent_batch)):
                     if not batch:
                         continue
                     try:
@@ -173,7 +183,7 @@ def collect_records(
                         logger.error(
                             "%s 저장 실패 lawd=%s ymd=%s (이 배치 건너뜀, 나머지 구·하트비트 계속): %s",
                             table, lawd_cd, ymd, e)
-                        failures.append(f"{label} 저장 {district_name} {ymd}")
+                        failures.append(_failure_label(kind, district_name, ymd, save=True))
 
             if sale_ok or rent_ok:
                 consecutive_failures = 0
@@ -190,44 +200,48 @@ def collect_records(
 
     if not aborted and retry_queue:
         _retry_failed_batches(retry_queue, failures, sales, rents, service_key=service_key, persist=persist,
-                              fetch_sales=fetch_sales, fetch_rents=fetch_rents, sleep=sleep)
+                              fetch_sales=fetch_sales, fetch_rents=fetch_rents, sleep=sleep, clock=clock)
     return sales, rents, aborted, failures
 
 
-_LABEL = {"sale": "매매", "rent": "전월세"}
 RETRY_PASS_DELAY = 10
-RETRY_PASS_MAX_STRAIGHT_FAILURES = 2
+# 1건이 페이지 수×최대 52초라 건수가 아닌 시간으로 끊는다 — 예산 직전 시작한 1건까지 최악 ~4.5분, 본 수집(~10분)과 합쳐도 job 제한 20분 안.
+RETRY_PASS_BUDGET = 150
 
 
 def _retry_failed_batches(retry_queue, failures, sales, rents, *, service_key, persist,
-                          fetch_sales, fetch_rents, sleep) -> None:
-    """fetch 실패 배치를 루프 끝에서 한 번씩 다시 받는다. 복구된 배치는 failures에서 지운다(제자리 수정)."""
+                          fetch_sales, fetch_rents, sleep, clock) -> None:
+    """fetch 실패 배치를 RETRY_PASS_BUDGET초 안에서 한 번씩 다시 받는다.
+
+    복구분은 failures에서 지우고 sales/rents에 더한 뒤 persist로 저장한다(인자 모두 제자리 수정).
+    """
     logger.info("수집 실패 %d건 끝에서 재시도", len(retry_queue))
     sleep(RETRY_PASS_DELAY)   # 마지막 배치가 실패했으면 쉬지 않고 곧바로 같은 경로를 다시 부르게 된다
-    recovered, straight = 0, 0
+    started = clock()
+    recovered = tried = 0
     for kind, lawd_cd, district_name, ymd in retry_queue:
+        if clock() - started >= RETRY_PASS_BUDGET:
+            logger.warning("끝 재시도 시간 예산 %d초 소진 — 남은 %d건 생략", RETRY_PASS_BUDGET, len(retry_queue) - tried)
+            break
+        tried += 1
         fetch_fn, out, table = ((fetch_sales, sales, "sale_records") if kind == "sale"
                                 else (fetch_rents, rents, "rent_records"))
         batch, ok = _fetch_batch(fetch_fn, kind, lawd_cd=lawd_cd, ymd=ymd, service_key=service_key)
         if not ok:
-            straight += 1
-            if straight >= RETRY_PASS_MAX_STRAIGHT_FAILURES:
-                # 재시도 1건이 최대 52초라, 경로가 계속 나쁘면 이 단계가 job 제한(20분)을 넘긴다.
-                logger.warning("끝 재시도 %d건 연속 실패 — 남은 재시도 생략", straight)
-                break
             continue
-        straight = 0
-        failures.remove(f"{_LABEL[kind]} {district_name} {ymd}")
+        failures.remove(_failure_label(kind, district_name, ymd))
         out.extend(batch)
         recovered += 1
+        logger.info("끝 재시도 복구: %s (%d건)", _failure_label(kind, district_name, ymd), len(batch))
         if persist is not None and batch:
             try:
                 persist(table, batch)
             except Exception as e:
+                # 새면 main이 이미 저장한 신규 거래의 알림을 못 보내고, 그 거래는 다음 실행에서 신규가 아니다.
                 logger.error("%s 저장 실패 lawd=%s ymd=%s (끝 재시도분): %s", table, lawd_cd, ymd, e)
-                failures.append(f"{_LABEL[kind]} 저장 {district_name} {ymd}")
+                failures.append(_failure_label(kind, district_name, ymd, save=True))
         sleep(0.5)
-    logger.info("끝 재시도 복구 %d/%d건", recovered, len(retry_queue))
+    logger.info("끝 재시도 복구 %d/%d건 (대기 %d건)", recovered, tried, len(retry_queue))
 
 
 def find_new_records(client, table: str, candidate_records: list[dict]) -> list[dict]:

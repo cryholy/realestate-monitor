@@ -1,3 +1,4 @@
+import urllib.parse
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from lib.api import (
     fetch_rents,
     make_record_id,
     _http_get,
+    _mask_service_key,
     API_RETRY_BACKOFFS,
 )
 
@@ -253,20 +255,44 @@ def test_parse_rent_drops_records_without_area_or_amount():
 @patch("lib.api.requests.get")
 def test_http_get_logs_each_failed_attempt_without_service_key(mock_get, caplog):
     # 재시도가 대부분 살려서 실행은 '성공'인데 수집이 1분→9분으로 는 것을 아무도 몰랐다 — 시도마다 남긴다.
+    key = "Ab+cD/eF=="   # requests는 예외 문구에 퍼센트 인코딩된 키를 넣는다 — 원문 치환만으로는 못 가린다
+    params = {"serviceKey": key, "LAWD_CD": "41135", "DEAL_YMD": "202611", "pageNo": 2}
+    encoded_url = "https://example.com/getRTMSDataSvcAptRent?" + urllib.parse.urlencode(params)
     ok = type("R", (), {"text": "<ok/>", "raise_for_status": lambda self: None})()
     mock_get.side_effect = [
         requests.exceptions.ReadTimeout("Read timed out. (read timeout=15)"),
-        requests.exceptions.ConnectionError("Max retries exceeded with url: /x?serviceKey=SECRET123&LAWD_CD=41135"),
+        requests.exceptions.ConnectionError(f"Max retries exceeded with url: {encoded_url}"),
         ok,
     ]
 
     with caplog.at_level("WARNING", logger="lib.api"):
-        assert _http_get("https://example.com", {"serviceKey": "SECRET123", "LAWD_CD": "41135",
-                                                 "DEAL_YMD": "202611", "pageNo": 2}) == "<ok/>"
+        assert _http_get("https://example.com/getRTMSDataSvcAptRent", params) == "<ok/>"
 
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 2
     assert "1/3" in warnings[0] and "ReadTimeout" in warnings[0]
     assert "2/3" in warnings[1] and "ConnectionError" in warnings[1]
-    assert all("lawd=41135" in w and "ymd=202611" in w and "page=2" in w for w in warnings)
-    assert "SECRET123" not in caplog.text
+    assert all("getRTMSDataSvcAptRent" in w and "lawd=41135" in w and "ymd=202611" in w and "page=2" in w
+               for w in warnings)
+    assert key not in caplog.text and urllib.parse.quote_plus(key) not in caplog.text
+
+
+@patch("lib.api.time.sleep")
+@patch("lib.api.requests.get")
+def test_http_get_logs_last_attempt_with_elapsed_and_cause(mock_get, _sleep, caplog):
+    mock_get.side_effect = requests.exceptions.ConnectionError(
+        "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))")
+
+    with caplog.at_level("WARNING", logger="lib.api"), pytest.raises(RuntimeError):
+        _http_get("https://example.com/getRTMSDataSvcAptTradeDev",
+                  {"serviceKey": "k", "LAWD_CD": "11680", "DEAL_YMD": "202612", "pageNo": 1})
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 3
+    assert "3/3" in warnings[-1] and "초" in warnings[-1] and "Remote end closed" in warnings[-1]
+
+
+def test_mask_service_key_covers_url_nested_in_another_query():
+    # 리다이렉트 오류 문구처럼 원 URL이 다른 URL 쿼리에 인코딩돼 들어가면 'serviceKey%3D' 형태가 된다.
+    text = "for url: https://x/err?returnUrl=https%3A%2F%2Fapis%2Fy%3FserviceKey%3DAb%252BcD%253D%26LAWD_CD%3D1"
+    assert "Ab%252BcD" not in _mask_service_key(text)

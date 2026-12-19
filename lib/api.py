@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 # serviceKey 값(인코딩/비인코딩 모두)을 로그·예외에서 마스킹. GH secret 마스킹은
 # %2B/%2F/%3D로 인코딩된 키를 놓치므로 파이썬 레벨에서 직접 제거한다.
-_SERVICE_KEY_RE = re.compile(r"(serviceKey=)[^&\s'\"()]*", re.IGNORECASE)
+_SERVICE_KEY_RE = re.compile(r"(serviceKey(?:=|%3D))[^&\s'\"()]*", re.IGNORECASE)
 
 
 def _mask_service_key(text: str) -> str:
@@ -256,8 +256,8 @@ def _http_get(url: str, params: dict) -> str:
             last_exc = e
             # 최종 오류엔 마지막 예외만 남아, 앞선 시도가 멈춤인지 끊김인지 보려면 시도마다 남겨야 한다.
             logger.warning(
-                "API 시도 %d/%d 실패 lawd=%s ymd=%s page=%s %.1f초 %s: %s",
-                attempt, len(delays), params.get("LAWD_CD"), params.get("DEAL_YMD"), params.get("pageNo"),
+                "API 시도 %d/%d 실패 %s lawd=%s ymd=%s page=%s %.1f초 %s: %s",
+                attempt, len(delays), url.rsplit("/", 1)[-1], params.get("LAWD_CD"), params.get("DEAL_YMD"), params.get("pageNo"),
                 time.monotonic() - started, type(e).__name__, _mask_service_key(str(e)))
     raise RuntimeError(_mask_service_key(f"API 호출 실패 ({len(delays)}회 시도): {url} — {last_exc}"))
 

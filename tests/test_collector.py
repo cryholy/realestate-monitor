@@ -5,7 +5,9 @@ cron 타임아웃 취소의 근본 원인: API가 죽어도 36개 fetch를 전�
   ① 서킷 브레이커 — 연속 N개 구가 통째로 실패하면 'API 다운'으로 보고 조기 종료
   ② 점진 저장 — 구 단위로 즉시 persist 해 중간 취소돼도 받은 만큼 보존
 """
-from collector import collect_records, DISTRICT_LAWD_CDS
+import math
+
+from collector import collect_records, DISTRICT_LAWD_CDS, RETRY_PASS_BUDGET, RETRY_PASS_DELAY
 
 
 def _sale(lawd_cd):
@@ -493,22 +495,58 @@ def test_retry_pass_keeps_batch_listed_when_it_fails_again():
     assert len(failures) == 1 and failures[0].startswith("전월세 강남구")
 
 
-def test_retry_pass_stops_after_two_straight_failures():
-    # 재시도마다 최대 52초라, 경로가 계속 나쁘면 재시도 단계가 20분 job 제한을 넘길 수 있다.
+def test_retry_pass_stops_when_time_budget_runs_out(caplog):
+    # 끝 재시도 1건은 페이지 수×최대 52초라, 건수가 아닌 시간으로 끊어야 job 제한(20분)을 지킨다.
+    # 10초 간격이면 예산 경계(150초)에 정확히 닿고 대기 10초도 구별된다: >=·대기 뒤 기준이면 15건, > 16건, 대기 앞 기준 14건.
+    step = 10
+    now = [0.0]
     rent_calls = []
 
     def dead_rent(*, lawd_cd, ymd, service_key):
         rent_calls.append(lawd_cd)
+        now[0] += step
         raise RuntimeError("Read timed out")
 
-    *_, aborted, failures = collect_records(
-        "KEY", 1, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=dead_rent,
-        sleep=lambda s: None)
+    def fake_sleep(seconds):
+        now[0] += seconds
 
-    n = len(DISTRICT_LAWD_CDS)
+    with caplog.at_level("WARNING", logger="collector"):
+        *_, aborted, failures = collect_records(
+            "KEY", 2, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=dead_rent,
+            sleep=fake_sleep, clock=lambda: now[0])
+
+    queued = 2 * len(DISTRICT_LAWD_CDS)
+    retried = math.ceil(RETRY_PASS_BUDGET / step)
     assert not aborted
-    assert len(rent_calls) == n + 2
-    assert len(failures) == n
+    assert len(rent_calls) == queued + retried
+    assert len(failures) == queued
+    assert f"남은 {queued - retried}건 생략" in caplog.text
+
+
+def test_retry_pass_reaches_other_districts_after_one_district_fails_twice():
+    # 한 구의 매매·전월세가 나란히 다시 실패해도 뒤에 있는 다른 구는 재시도돼야 한다.
+    gangnam = "11680"
+    last_lawd = DISTRICT_LAWD_CDS[-1][0]
+    last_calls = []
+
+    def sales(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            raise RuntimeError("Read timed out")
+        return [_sale(lawd_cd)]
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            raise RuntimeError("Read timed out")
+        if lawd_cd == last_lawd:
+            last_calls.append(ymd)
+            if len(last_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    *_, failures = collect_records("KEY", 1, fetch_sales=sales, fetch_rents=rents, sleep=lambda s: None)
+
+    assert len(last_calls) == 2
+    assert [f.split()[:2] for f in failures] == [["매매", "강남구"], ["전월세", "강남구"]]
 
 
 def test_no_retry_pass_after_circuit_breaker_abort():
@@ -524,3 +562,159 @@ def test_no_retry_pass_after_circuit_breaker_abort():
 
     assert aborted
     assert len(attempted) == 6
+
+
+def test_retry_pass_removes_only_the_recovered_entry():
+    # 같은 구의 매매는 다시 실패하고 전월세만 복구되면, 지워지는 건 전월세 항목뿐이어야 한다.
+    gangnam = "11680"
+    rent_calls = []
+
+    def sales(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            raise RuntimeError("Read timed out")
+        return [_sale(lawd_cd)]
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            rent_calls.append(ymd)
+            if len(rent_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    *_, failures = collect_records("KEY", 1, fetch_sales=sales, fetch_rents=rents, sleep=lambda s: None)
+
+    assert len(failures) == 1 and failures[0].startswith("매매 강남구")
+
+
+def test_retry_pass_keeps_earlier_save_failure_entry():
+    # 앞서 생긴 '저장' 실패는 끝 재시도 복구와 무관하다 — 남아 있어야 요약이 데이터 누락을 알린다.
+    first_lawd, first_name = DISTRICT_LAWD_CDS[0]
+    last_lawd, last_name = DISTRICT_LAWD_CDS[-1]
+    rent_calls = []
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == last_lawd:
+            rent_calls.append(ymd)
+            if len(rent_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    def persist(table, recs):
+        if table == "rent_records" and recs[0]["apt_seq"] == first_lawd:
+            raise RuntimeError("upsert 500")
+
+    *_, failures = collect_records(
+        "KEY", 1, persist=persist, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=rents,
+        sleep=lambda s: None)
+
+    assert len(rent_calls) == 2
+    assert len(failures) == 1 and failures[0].startswith(f"전월세 저장 {first_name}")
+
+
+def test_retry_pass_save_failure_is_isolated_and_listed():
+    # 끝 재시도분 저장 예외가 새면 main이 이미 저장한 신규 거래의 알림을 못 보내고, 다음 실행에선 신규가 아니다.
+    gangnam = "11680"
+    rent_calls = []
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            rent_calls.append(ymd)
+            if len(rent_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    def persist(table, recs):
+        if table == "rent_records" and recs[0]["apt_seq"] == gangnam:
+            raise RuntimeError("upsert 500")
+
+    _, got_rents, aborted, failures = collect_records(
+        "KEY", 1, persist=persist, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=rents,
+        sleep=lambda s: None)
+
+    assert not aborted
+    assert len(failures) == 1 and failures[0].startswith("전월세 저장 강남구")
+    assert len(got_rents) == len(DISTRICT_LAWD_CDS)
+
+
+def test_retry_pass_recovers_sale_batch_into_sale_table():
+    gangnam = "11680"
+    sale_calls = []
+    persisted = []
+
+    def sales(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            sale_calls.append(ymd)
+            if len(sale_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_sale(lawd_cd)]
+
+    got_sales, got_rents, _, failures = collect_records(
+        "KEY", 1, persist=lambda table, recs: persisted.append((table, recs[0]["apt_seq"])),
+        fetch_sales=sales, fetch_rents=lambda **kw: [_rent(kw["lawd_cd"])], sleep=lambda s: None)
+
+    n = len(DISTRICT_LAWD_CDS)
+    assert failures == []
+    assert ("sale_records", gangnam) in persisted
+    assert ("rent_records", gangnam) in persisted and persisted.count(("rent_records", gangnam)) == 1
+    assert len(got_sales) == n and len(got_rents) == n
+
+
+def test_retry_pass_without_persist_reports_no_failure():
+    # backfill --dry-run은 persist=None — 복구분을 저장하려다 가짜 '저장' 실패를 내면 안 된다.
+    gangnam = "11680"
+    rent_calls = []
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            rent_calls.append(ymd)
+            if len(rent_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    *_, failures = collect_records(
+        "KEY", 1, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=rents, sleep=lambda s: None)
+
+    assert failures == []
+
+
+def test_retry_pass_waits_only_when_there_are_failures():
+    def run(fetch_rents):
+        slept = []
+        collect_records("KEY", 1, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=fetch_rents,
+                        sleep=slept.append)
+        return slept
+
+    calls = []
+
+    def flaky(*, lawd_cd, ymd, service_key):
+        calls.append(lawd_cd)
+        if len(calls) == 1:
+            raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    assert RETRY_PASS_DELAY in run(flaky)
+    assert RETRY_PASS_DELAY not in run(lambda **kw: [_rent(kw["lawd_cd"])])
+
+
+def test_retry_pass_removes_recovered_entry_ahead_of_remaining_failure():
+    # 복구 항목이 목록 맨 끝이 아닐 때도 그 항목만 지워야 한다(마지막 원소를 지우는 회귀 방지).
+    gangnam = "11680"
+    last_lawd, last_name = DISTRICT_LAWD_CDS[-1]
+    rent_calls = []
+
+    def sales(*, lawd_cd, ymd, service_key):
+        if lawd_cd == last_lawd:
+            raise RuntimeError("Read timed out")
+        return [_sale(lawd_cd)]
+
+    def rents(*, lawd_cd, ymd, service_key):
+        if lawd_cd == gangnam:
+            rent_calls.append(ymd)
+            if len(rent_calls) == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    *_, failures = collect_records("KEY", 1, fetch_sales=sales, fetch_rents=rents, sleep=lambda s: None)
+
+    assert len(rent_calls) == 2
+    assert len(failures) == 1 and failures[0].startswith(f"매매 {last_name}")
