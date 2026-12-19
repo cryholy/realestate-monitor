@@ -138,11 +138,13 @@ def collect_records(
 
     Returns: (sales, rents, aborted, failures) — aborted=True면 서킷 브레이커로 조기 종료.
              failures는 실패한 배치 목록('전월세 강남구 202612', '매매 저장 성동구 202612').
+             fetch 실패는 루프 끝에서 한 번 더 받고(서킷 브레이커 종료 시 제외), 그래도 실패한 것만 남는다.
              서킷 브레이커가 안 켜지는 부분 실패(한 구·한 종류)를 요약에 드러내는 데 쓴다.
     """
     sales: list[dict] = []
     rents: list[dict] = []
     failures: list[str] = []
+    retry_queue: list[tuple[str, str, str, str]] = []
     consecutive_failures = 0
     aborted = False
 
@@ -157,8 +159,10 @@ def collect_records(
 
             sales.extend(sale_batch)
             rents.extend(rent_batch)
-            failures += [f"{label} {district_name} {ymd}"
-                         for label, ok in (("매매", sale_ok), ("전월세", rent_ok)) if not ok]
+            for kind, ok in (("sale", sale_ok), ("rent", rent_ok)):
+                if not ok:
+                    failures.append(f"{_LABEL[kind]} {district_name} {ymd}")
+                    retry_queue.append((kind, lawd_cd, district_name, ymd))
             if persist is not None:
                 for table, label, batch in (("sale_records", "매매", sale_batch), ("rent_records", "전월세", rent_batch)):
                     if not batch:
@@ -184,7 +188,46 @@ def collect_records(
 
             sleep(0.5)   # rate limit safety margin
 
+    if not aborted and retry_queue:
+        _retry_failed_batches(retry_queue, failures, sales, rents, service_key=service_key, persist=persist,
+                              fetch_sales=fetch_sales, fetch_rents=fetch_rents, sleep=sleep)
     return sales, rents, aborted, failures
+
+
+_LABEL = {"sale": "매매", "rent": "전월세"}
+RETRY_PASS_DELAY = 10
+RETRY_PASS_MAX_STRAIGHT_FAILURES = 2
+
+
+def _retry_failed_batches(retry_queue, failures, sales, rents, *, service_key, persist,
+                          fetch_sales, fetch_rents, sleep) -> None:
+    """fetch 실패 배치를 루프 끝에서 한 번씩 다시 받는다. 복구된 배치는 failures에서 지운다(제자리 수정)."""
+    logger.info("수집 실패 %d건 끝에서 재시도", len(retry_queue))
+    sleep(RETRY_PASS_DELAY)   # 마지막 배치가 실패했으면 쉬지 않고 곧바로 같은 경로를 다시 부르게 된다
+    recovered, straight = 0, 0
+    for kind, lawd_cd, district_name, ymd in retry_queue:
+        fetch_fn, out, table = ((fetch_sales, sales, "sale_records") if kind == "sale"
+                                else (fetch_rents, rents, "rent_records"))
+        batch, ok = _fetch_batch(fetch_fn, kind, lawd_cd=lawd_cd, ymd=ymd, service_key=service_key)
+        if not ok:
+            straight += 1
+            if straight >= RETRY_PASS_MAX_STRAIGHT_FAILURES:
+                # 재시도 1건이 최대 52초라, 경로가 계속 나쁘면 이 단계가 job 제한(20분)을 넘긴다.
+                logger.warning("끝 재시도 %d건 연속 실패 — 남은 재시도 생략", straight)
+                break
+            continue
+        straight = 0
+        failures.remove(f"{_LABEL[kind]} {district_name} {ymd}")
+        out.extend(batch)
+        recovered += 1
+        if persist is not None and batch:
+            try:
+                persist(table, batch)
+            except Exception as e:
+                logger.error("%s 저장 실패 lawd=%s ymd=%s (끝 재시도분): %s", table, lawd_cd, ymd, e)
+                failures.append(f"{_LABEL[kind]} 저장 {district_name} {ymd}")
+        sleep(0.5)
+    logger.info("끝 재시도 복구 %d/%d건", recovered, len(retry_queue))
 
 
 def find_new_records(client, table: str, candidate_records: list[dict]) -> list[dict]:

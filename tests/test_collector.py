@@ -450,3 +450,77 @@ def test_collect_records_can_skip_recent_months():
                     fetch_sales=fetch, fetch_rents=fetch, sleep=lambda s: None)
 
     assert set(seen) == {ymd_list(3)[2]}
+
+
+def test_collect_records_retries_failed_batch_once_at_end():
+    # 러너→data.go.kr 지연은 일시적이라, 재시도 3회를 다 쓴 배치도 잠시 뒤 다시 받으면 대개 성공한다.
+    calls = {"11680": 0}
+    persisted = []
+
+    def flaky_gangnam_rent(*, lawd_cd, ymd, service_key):
+        if lawd_cd == "11680":
+            calls["11680"] += 1
+            if calls["11680"] == 1:
+                raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    _, rents, aborted, failures = collect_records(
+        "KEY", 1, persist=lambda table, recs: persisted.append((table, recs[0]["apt_seq"])),
+        fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=flaky_gangnam_rent,
+        sleep=lambda s: None)
+
+    assert not aborted
+    assert failures == []
+    assert calls["11680"] == 2
+    assert ("rent_records", "11680") in persisted
+    assert len(rents) == len(DISTRICT_LAWD_CDS)
+
+
+def test_retry_pass_keeps_batch_listed_when_it_fails_again():
+    calls = []
+
+    def dead_gangnam_rent(*, lawd_cd, ymd, service_key):
+        if lawd_cd == "11680":
+            calls.append(ymd)
+            raise RuntimeError("Read timed out")
+        return [_rent(lawd_cd)]
+
+    *_, failures = collect_records(
+        "KEY", 1, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=dead_gangnam_rent,
+        sleep=lambda s: None)
+
+    assert len(calls) == 2
+    assert len(failures) == 1 and failures[0].startswith("전월세 강남구")
+
+
+def test_retry_pass_stops_after_two_straight_failures():
+    # 재시도마다 최대 52초라, 경로가 계속 나쁘면 재시도 단계가 20분 job 제한을 넘길 수 있다.
+    rent_calls = []
+
+    def dead_rent(*, lawd_cd, ymd, service_key):
+        rent_calls.append(lawd_cd)
+        raise RuntimeError("Read timed out")
+
+    *_, aborted, failures = collect_records(
+        "KEY", 1, fetch_sales=lambda **kw: [_sale(kw["lawd_cd"])], fetch_rents=dead_rent,
+        sleep=lambda s: None)
+
+    n = len(DISTRICT_LAWD_CDS)
+    assert not aborted
+    assert len(rent_calls) == n + 2
+    assert len(failures) == n
+
+
+def test_no_retry_pass_after_circuit_breaker_abort():
+    attempted = []
+
+    def failing(*, lawd_cd, ymd, service_key):
+        attempted.append(lawd_cd)
+        raise RuntimeError("API down")
+
+    *_, aborted, _ = collect_records(
+        "KEY", 1, max_consecutive_failures=3, fetch_sales=failing, fetch_rents=failing,
+        sleep=lambda s: None)
+
+    assert aborted
+    assert len(attempted) == 6

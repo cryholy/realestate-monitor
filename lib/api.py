@@ -244,16 +244,21 @@ def make_record_id(record: dict, kind: str) -> str:
 def _http_get(url: str, params: dict) -> str:
     delays = [0] + API_RETRY_BACKOFFS
     last_exc = None
-    for delay in delays:
+    for attempt, delay in enumerate(delays, start=1):
         if delay:
             time.sleep(delay)
+        started = time.monotonic()
         try:
             resp = requests.get(url, params=params, timeout=API_TIMEOUT)
             resp.raise_for_status()
             return resp.text
         except requests.RequestException as e:
             last_exc = e
-            continue
+            # 최종 오류엔 마지막 예외만 남아, 앞선 시도가 멈춤인지 끊김인지 보려면 시도마다 남겨야 한다.
+            logger.warning(
+                "API 시도 %d/%d 실패 lawd=%s ymd=%s page=%s %.1f초 %s: %s",
+                attempt, len(delays), params.get("LAWD_CD"), params.get("DEAL_YMD"), params.get("pageNo"),
+                time.monotonic() - started, type(e).__name__, _mask_service_key(str(e)))
     raise RuntimeError(_mask_service_key(f"API 호출 실패 ({len(delays)}회 시도): {url} — {last_exc}"))
 
 

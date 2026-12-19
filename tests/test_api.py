@@ -247,3 +247,26 @@ def test_parse_rent_drops_records_without_area_or_amount():
     items = [rent("50,000", "0", "84.9"), rent("0", "150", "59.9"), rent("", "0", "84.9"), rent("50,000", "0", "-")]
 
     assert len(parse_xml(_xml(items, 4), kind="rent")) == 2
+
+
+@patch("lib.api.time.sleep", lambda *_: None)
+@patch("lib.api.requests.get")
+def test_http_get_logs_each_failed_attempt_without_service_key(mock_get, caplog):
+    # 재시도가 대부분 살려서 실행은 '성공'인데 수집이 1분→9분으로 는 것을 아무도 몰랐다 — 시도마다 남긴다.
+    ok = type("R", (), {"text": "<ok/>", "raise_for_status": lambda self: None})()
+    mock_get.side_effect = [
+        requests.exceptions.ReadTimeout("Read timed out. (read timeout=15)"),
+        requests.exceptions.ConnectionError("Max retries exceeded with url: /x?serviceKey=SECRET123&LAWD_CD=41135"),
+        ok,
+    ]
+
+    with caplog.at_level("WARNING", logger="lib.api"):
+        assert _http_get("https://example.com", {"serviceKey": "SECRET123", "LAWD_CD": "41135",
+                                                 "DEAL_YMD": "202611", "pageNo": 2}) == "<ok/>"
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert "1/3" in warnings[0] and "ReadTimeout" in warnings[0]
+    assert "2/3" in warnings[1] and "ConnectionError" in warnings[1]
+    assert all("lawd=41135" in w and "ymd=202611" in w and "page=2" in w for w in warnings)
+    assert "SECRET123" not in caplog.text
