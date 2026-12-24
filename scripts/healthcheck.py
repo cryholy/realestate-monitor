@@ -31,15 +31,19 @@ from lib.notifier import send_telegram  # noqa: E402
 WORKFLOW_FILE = "monitor.yml"
 KST = timezone(timedelta(hours=9))
 
-# 일 1회(24h) cadence + GitHub schedule 지터 여유(~12h). 이 안에 schedule run이
+# 실행일 간격(24h) + GitHub schedule 지터 여유(~12h). 이 안에 schedule run이
 # 하나도 없으면 트리거 누락으로 본다. 실제 run 실패는 conclusion 검사가 당일에 잡으므로
-# 이 값은 오탐 방지를 위해 넉넉히 둔다.
+# 이 값은 오탐 방지를 위해 넉넉히 둔다. 쉬는 날이 낀 날의 기준은 stale_threshold_hours 참조.
 STALE_THRESHOLD_HOURS = 36
+
+# monitor.yml cron이 쉬는 요일(UTC, date.weekday() 기준 월=0) — 일·월. 영업일 신고분이 다음날
+# 새벽에 공개돼 이 이틀은 받을 게 없다. cron과 어긋나면 test_rest_days_match_the_monitor_cron이 잡는다.
+MONITOR_OFF_WEEKDAYS = frozenset({6, 0})
 
 # run을 한 건만 받으면 그 한 건이 정말 최신인지 검증할 방법이 없다. 창을 두고 max를
 # 취하면 정렬이 깨진 응답에 면역이고, 무엇보다 받은 창 전체를 로그로 남길 수 있다.
 # 2026-09-29 그 로그가 오탐의 실체를 밝혔다 — 정렬이 깨진 게 아니라 '부분 결과'였다
-# (아래 BAD_VERDICT_RETRIES 참조). 10건이면 일 1회 cadence로 10일치.
+# (아래 BAD_VERDICT_RETRIES 참조). 10건이면 주 5회 cadence로 2주치.
 RUNS_WINDOW = 10
 
 # 나쁜 소식(ok가 아닌 판정)은 알리기 전에 재조회로 확인한다. 근거는 assess_health 참조.
@@ -58,6 +62,22 @@ def humanize_delta(delta_h: float) -> str:
     if mins == 0:
         return f"{hours}시간"
     return f"{hours}시간 {mins}분"
+
+
+def stale_threshold_hours(now: datetime) -> int:
+    """now 시점에 허용하는 최신 run의 나이(시간). 일 60 · 월·화 84 · 수~토 36.
+
+    쉬는 날에는 run이 생기지 않으므로 오늘(UTC)과 그 직전에 이어진 쉬는 날 하루마다 24h를
+    더 봐준다. 화요일도 84h인 것은 그날 run이 뜨기 전까지 토요일 run이 최신이기 때문이다.
+    """
+    today = now.astimezone(timezone.utc).date()
+    off_days = int(today.weekday() in MONITOR_OFF_WEEKDAYS)
+    # 7일을 다 쉬는 설정이어도 감시가 무한 루프로 조용히 죽지 않게 범위를 묶는다.
+    for back in range(1, 7):
+        if (today - timedelta(days=back)).weekday() not in MONITOR_OFF_WEEKDAYS:
+            break
+        off_days += 1
+    return STALE_THRESHOLD_HOURS + 24 * off_days
 
 
 def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
@@ -164,8 +184,9 @@ def assess_health(
         if attempt:
             sleep(BAD_VERDICT_RETRY_DELAY_S)
         latest = fetch(repo=repo, token=token)
+        now = now_fn()
         verdict, delta_h = evaluate_health(
-            latest, now=now_fn(), threshold_hours=STALE_THRESHOLD_HOURS)
+            latest, now=now, threshold_hours=stale_threshold_hours(now))
         if verdict == "ok":
             if attempt:
                 print(f"재조회 {attempt}회 만에 정상 — 직전 판정은 부분 응답이었다")
@@ -183,7 +204,7 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
     if verdict == "never":
         return (
             "🚨 부동산 데이터 자동 수집이 한 번도 동작하지 않았어요\n\n"
-            "매일 18:00경 실행되도록 cron이 설정되어 있지만,\n"
+            "화~토 18:00경 실행되도록 cron이 설정되어 있지만,\n"
             "실제로 자동 트리거된 기록이 없습니다.\n"
             f"(수동 실행은 별개. 확인 시각: {now_kst})\n\n"
             "▶︎ 점검\n"
@@ -196,8 +217,8 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
         delay_str = humanize_delta(delta_h)
         return (
             f"🚨 부동산 데이터 수집이 {delay_str}째 트리거되지 않았어요\n\n"
-            "매일 18:00경 돌아야 할 자동 수집이 멈춘 상태입니다.\n"
-            f"(허용 지연: {humanize_delta(STALE_THRESHOLD_HOURS)})\n\n"
+            "화~토 18:00경 돌아야 할 자동 수집이 멈춘 상태입니다.\n"
+            f"(허용 지연: {humanize_delta(stale_threshold_hours(now))})\n\n"
             f"마지막 실행  {last_kst}\n"
             f"현재         {now_kst}\n\n"
             f"{manual}"
@@ -227,7 +248,7 @@ def main() -> int:
     now = datetime.now(timezone.utc)
 
     if verdict == "ok":
-        print(f"OK latest={latest} delta_h={delta_h} threshold={STALE_THRESHOLD_HOURS}")
+        print(f"OK latest={latest} delta_h={delta_h} threshold={stale_threshold_hours(now)}")
         return 0
 
     alert_text = build_alert_text(verdict, latest, delta_h, now=now, repo=repo)

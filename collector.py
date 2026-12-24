@@ -268,7 +268,7 @@ def find_new_records(client, table: str, candidate_records: list[dict]) -> list[
 
 def _deliver(client, bot_token: str, chat_id: str, msg: str, *,
              rule_id, dedup_key: str, alert_type: str, label: str) -> tuple[int, int]:
-    """(발송 1/0, 실패 1/0). 매매가·급매는 새 거래로만 평가돼 발송 실패가 재발송되지 않는다(전세가율은 매일 재평가)."""
+    """(발송 1/0, 실패 1/0). 매매가·급매는 새 거래로만 평가돼 발송 실패가 재발송되지 않는다(전세가율은 실행마다 재평가)."""
     try:
         send_telegram(token=bot_token, chat_id=chat_id, text=msg)
     except Exception as e:

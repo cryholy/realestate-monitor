@@ -1,10 +1,10 @@
 # realestate_monitor
 
-서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동)와 성남 분당구 아파트 매매·전월세 거래를 매일 Supabase에 누적하고, 관심단지 거래를 텔레그램으로 알린다 — 자기 시세 대비 −8% 이하 정상매물은 급매 조사 신호로 따로 보내고, 관심단지 새 거래는 매일 요약 끝에 한 줄씩 붙인다(설계: `docs/2026-12-19-watchlist-alert-design.md`). 룰별 가격선(`max_price_만원`)·전세가율 임계값 알림도 남아 있다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
+서울 9개 구(성동·광진·마포·서초·강남·송파·용산·동작·강동)와 성남 분당구 아파트 매매·전월세 거래를 화~토 Supabase에 누적하고, 관심단지 거래를 텔레그램으로 알린다 — 자기 시세 대비 −8% 이하 정상매물은 급매 조사 신호로 따로 보내고, 관심단지 새 거래는 실행마다 요약 끝에 한 줄씩 붙인다(설계: `docs/2026-12-19-watchlist-alert-design.md`). 룰별 가격선(`max_price_만원`)·전세가율 임계값 알림도 남아 있다. 사이클·갭 분석은 Supabase Studio Reports에서 시각화.
 
 ## 인프라
 
-- **GitHub Actions** (cron 1일 1회, 실행 목표 18:00 KST, private repo)
+- **GitHub Actions** (cron 화~토 1일 1회, 실행 목표 18:00 KST, private repo) — 영업일 신고분이 다음날 새벽에 공개돼 일·월에는 새 거래가 거의 없다. 주말 신고분은 화요일 실행이 함께 받는다.
 - **Supabase** (PostgreSQL, 무료 500MB)
 - **Metabase Cloud** (대시보드, 무료)
 - **Telegram Bot** (알림)

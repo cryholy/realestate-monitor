@@ -7,7 +7,9 @@
 넉넉히(>1일) 둬도 실제 실패를 당일에 잡는다.
 """
 import json
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from scripts import healthcheck
@@ -247,3 +249,62 @@ def test_failed_alert_warns_that_rerun_cannot_recover_new_trades():
     # 실패 run도 새 거래를 이미 저장했을 수 있다 — 재실행하면 '신규 0건 ✅'이 나와 없던 일처럼 보인다.
     text = healthcheck.build_alert_text("failed", _run(1, conclusion="failure"), 1, now=NOW, repo="o/r")
     assert "재실행해도" in text and "복구되지 않" in text
+
+
+def _at(y, m, d, hour=12):
+    return datetime(y, m, d, hour, tzinfo=UTC)
+
+
+def test_stale_threshold_grows_by_a_day_for_each_day_monitor_rests():
+    # 일요일은 토요일 run이 하루 더, 월·화요일은 이틀 더 묵어도 정상이다. 수~토는 종전 36h 그대로.
+    expected = {
+        _at(2026, 12, 27): 60,   # 일
+        _at(2026, 12, 28): 84,   # 월
+        _at(2026, 12, 29): 84,   # 화 — 화요일 run이 아직 안 떴을 수 있다
+        _at(2026, 12, 30): 36,   # 수
+        _at(2026, 12, 31): 36,   # 목
+        _at(2027, 1, 1): 36,     # 금
+        _at(2027, 1, 2): 36,     # 토
+    }
+    assert {now: healthcheck.stale_threshold_hours(now) for now in expected} == expected
+
+
+def test_saturday_run_is_not_stale_on_tuesday_before_monitor_starts():
+    # 화~토 cron 전환 직후 매주 났을 오탐: 토요일 run이 72h 묵었지만 그 사이 예정된 실행이 없었다.
+    saturday_run = {"created_at": _at(2026, 12, 26, 10), "status": "completed", "conclusion": "success"}
+
+    _, verdict, _ = healthcheck.assess_health(
+        repo="o/r", token="t", fetch=lambda *, repo, token: saturday_run,
+        now_fn=lambda: _at(2026, 12, 29, 10), sleep=lambda _s: None,
+    )
+
+    assert verdict == "ok"
+
+
+def test_stale_alert_states_the_allowance_that_was_actually_applied():
+    # 84h 기준으로 판정해 놓고 "허용 지연: 36시간"이라고 알리면 읽는 사람이 판정을 재현할 수 없다.
+    text = healthcheck.build_alert_text(
+        "stale", {"created_at": _at(2026, 12, 25, 10)}, 96, now=_at(2026, 12, 29, 10), repo="o/r")
+
+    assert "허용 지연: 84시간" in text
+    assert "매일" not in text
+
+
+def _cron_weekdays(expr):
+    """cron 요일 필드(일=0)를 date.weekday() 값(월=0) 집합으로."""
+    field = expr.split()[4]
+    if field == "*":
+        return set(range(7))
+    days = set()
+    for part in field.split(","):
+        lo, _, hi = part.partition("-")
+        days.update(range(int(lo), int(hi or lo) + 1))
+    return {(d - 1) % 7 for d in days}
+
+
+def test_rest_days_match_the_monitor_cron():
+    # 한쪽만 바꾸면 조용히 어긋난다 — cron만 넓히면 감시가 무뎌지고, 쉬는 날만 줄이면 매주 오탐이 난다.
+    workflow = (Path(__file__).parent.parent / ".github/workflows/monitor.yml").read_text()
+    cron = re.search(r'cron:\s*"([^"]+)"', workflow).group(1)
+
+    assert set(range(7)) - _cron_weekdays(cron) == healthcheck.MONITOR_OFF_WEEKDAYS
