@@ -65,19 +65,21 @@ def humanize_delta(delta_h: float) -> str:
 
 
 def stale_threshold_hours(now: datetime) -> int:
-    """now 시점에 허용하는 최신 run의 나이(시간). 일 60 · 월·화 84 · 수~토 36.
+    """now 시점에 허용하는 최신 run의 나이(시간). 일 48 · 월 72 · 화 84 · 수~토 36.
 
-    쉬는 날에는 run이 생기지 않으므로 오늘(UTC)과 그 직전에 이어진 쉬는 날 하루마다 24h를
-    더 봐준다. 화요일도 84h인 것은 그날 run이 뜨기 전까지 토요일 run이 최신이기 때문이다.
+    쉬는 날에는 run이 생기지 않으므로 오늘(UTC) 직전에 이어진 쉬는 날 하루마다 24h를 더
+    봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 24h를 주면 토요일 run
+    누락이 화요일까지 묻힌다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
+    시작한다는 전제가 깔려 있다(04:23Z + 관측 지연 최대 17h).
     """
     today = now.astimezone(timezone.utc).date()
-    off_days = int(today.weekday() in MONITOR_OFF_WEEKDAYS)
+    hours = STALE_THRESHOLD_HOURS + (12 if today.weekday() in MONITOR_OFF_WEEKDAYS else 0)
     # 7일을 다 쉬는 설정이어도 감시가 무한 루프로 조용히 죽지 않게 범위를 묶는다.
     for back in range(1, 7):
         if (today - timedelta(days=back)).weekday() not in MONITOR_OFF_WEEKDAYS:
             break
-        off_days += 1
-    return STALE_THRESHOLD_HOURS + 24 * off_days
+        hours += 24
+    return hours
 
 
 def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
@@ -218,7 +220,7 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
         return (
             f"🚨 부동산 데이터 수집이 {delay_str}째 트리거되지 않았어요\n\n"
             "화~토 18:00경 돌아야 할 자동 수집이 멈춘 상태입니다.\n"
-            f"(허용 지연: {humanize_delta(stale_threshold_hours(now))})\n\n"
+            f"(허용 지연: {humanize_delta(stale_threshold_hours(now))} — 실행이 없는 일·월 포함)\n\n"
             f"마지막 실행  {last_kst}\n"
             f"현재         {now_kst}\n\n"
             f"{manual}"
@@ -244,8 +246,9 @@ def main() -> int:
     bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
 
-    latest, verdict, delta_h = assess_health(repo=repo, token=gh_token)
+    # 판정과 문구가 시각을 따로 읽으면 UTC 자정을 사이에 두고 서로 다른 요일 기준을 쓴다.
     now = datetime.now(timezone.utc)
+    latest, verdict, delta_h = assess_health(repo=repo, token=gh_token, now_fn=lambda: now)
 
     if verdict == "ok":
         print(f"OK latest={latest} delta_h={delta_h} threshold={stale_threshold_hours(now)}")

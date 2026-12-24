@@ -549,11 +549,11 @@ def main() -> int:
     )
     if fetch_failures:
         shown = ", ".join(fetch_failures[:5]) + (" 외" if len(fetch_failures) > 5 else "")
-        summary = f"⚠️ 일부 수집 실패 {len(fetch_failures)}건: {shown} — Actions 로그 확인\n\n" + summary
+        summary = f"⚠️ 일부 수집 실패 {len(fetch_failures)}건: {shown} — Actions 로그 확인, 급하면 수동 실행(다음 예정 실행은 길면 사흘 뒤)\n\n" + summary
     if aborted:
         summary = ("⚠️ 수집 실패 — 일부 구만 수집 (조기 종료)\n"
                    "원인 미확정: API 서버 장애 또는 러너 네트워크 차단\n"
-                   "데이터는 다음 성공 실행에서 UPSERT로 보정됩니다\n\n") + summary
+                   "데이터는 다음 성공 실행에서 UPSERT로 보정됩니다(일·월은 쉬므로 급하면 수동 실행)\n\n") + summary
     if failed_stages:
         summary = f"⚠️ 알림 단계 실패: {', '.join(failed_stages)} — Actions 로그 확인\n\n" + summary
     summary_failed = False

@@ -13,8 +13,9 @@ on:
     # 최소 2주 재측정 전에는 되돌리지 말 것 — 450723f가 1일 관측으로 되돌린 전례가 있다.
     #
     # 화~토만 돈다 — 영업일 신고분이 다음날 새벽(KST)에 공개돼 일·월 실행은 받을 게 없다
-    # (2026-06~11 매매 신규의 1.8%). 주말 신고분은 화요일 실행이 함께 받는다.
-    # 요일을 바꾸면 scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS도 맞춘다.
+    # (2026-06~11 매매 신규의 1.8%). 주말 신고분은 화요일 실행이 함께 받는다(수집 창 2개월 안에서).
+    # 요일을 바꾸면 scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS와 경보 문구("화~토")도 맞춘다.
+    # 시각을 UTC 늦은 쪽으로 옮기면 run이 다음 UTC 날로 넘어가 healthcheck 요일 기준이 오탐을 낸다.
     - cron: "23 4 * * 2-6"
   workflow_dispatch:
     inputs:

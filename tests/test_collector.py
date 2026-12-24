@@ -311,6 +311,7 @@ def test_main_summary_warns_on_partial_collection_failure(monkeypatch):
 
     assert code == 0
     assert sent[-1].startswith("⚠️ 일부 수집 실패 1건: 매매 분당구 202612")
+    assert "수동 실행" in sent[-1].splitlines()[0], "다음 예정 실행이 사흘 뒤일 수 있다"
     assert "특이사항 없음" not in sent[-1]
 
 

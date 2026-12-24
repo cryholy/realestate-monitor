@@ -255,11 +255,12 @@ def _at(y, m, d, hour=12):
     return datetime(y, m, d, hour, tzinfo=UTC)
 
 
-def test_stale_threshold_grows_by_a_day_for_each_day_monitor_rests():
-    # 일요일은 토요일 run이 하루 더, 월·화요일은 이틀 더 묵어도 정상이다. 수~토는 종전 36h 그대로.
+def test_stale_threshold_by_weekday():
+    # 쉬는 날에는 기다릴 run이 없어 12h씩만 더 봐준다(24h면 토요일 누락이 화요일까지 묻힌다).
+    # 화요일은 그날 run이 뜨기 전까지 토요일 run이 최신이라 이틀을 통째로 더한다. 수~토는 종전 36h.
     expected = {
-        _at(2026, 12, 27): 60,   # 일
-        _at(2026, 12, 28): 84,   # 월
+        _at(2026, 12, 27): 48,   # 일
+        _at(2026, 12, 28): 72,   # 월
         _at(2026, 12, 29): 84,   # 화 — 화요일 run이 아직 안 떴을 수 있다
         _at(2026, 12, 30): 36,   # 수
         _at(2026, 12, 31): 36,   # 목
@@ -270,7 +271,7 @@ def test_stale_threshold_grows_by_a_day_for_each_day_monitor_rests():
 
 
 def test_saturday_run_is_not_stale_on_tuesday_before_monitor_starts():
-    # 화~토 cron 전환 직후 매주 났을 오탐: 토요일 run이 72h 묵었지만 그 사이 예정된 실행이 없었다.
+    # 화~토 cron 전환 직후 매주 났을 오탐: 화요일 run이 지연돼 아직 안 떴고 토요일 run이 72h 묵었다.
     saturday_run = {"created_at": _at(2026, 12, 26, 10), "status": "completed", "conclusion": "success"}
 
     _, verdict, _ = healthcheck.assess_health(
@@ -287,7 +288,71 @@ def test_stale_alert_states_the_allowance_that_was_actually_applied():
         "stale", {"created_at": _at(2026, 12, 25, 10)}, 96, now=_at(2026, 12, 29, 10), repo="o/r")
 
     assert "허용 지연: 84시간" in text
+    assert "일·월" in text, "쉬는 날을 뺀 실제 공백을 읽는 사람이 계산할 수 없다"
     assert "매일" not in text
+
+
+def test_never_alert_does_not_claim_a_daily_schedule():
+    assert "매일" not in healthcheck.build_alert_text("never", None, None, now=_at(2026, 12, 29), repo="o/r")
+
+
+def _assess(latest_at, now):
+    run = {"created_at": latest_at, "status": "completed", "conclusion": "success"}
+    _, verdict, _ = healthcheck.assess_health(
+        repo="o/r", token="t", fetch=lambda *, repo, token: run,
+        now_fn=lambda: now, sleep=lambda _s: None,
+    )
+    return verdict
+
+
+def test_missed_saturday_run_is_caught_on_sunday():
+    # 금요일 run이 최신으로 남은 채 일요일이 됐다 — 화요일까지 묻히면 금요일 신고분 알림이 사흘 밀린다.
+    assert _assess(_at(2026, 12, 25, 9), datetime(2026, 12, 27, 14, 7, tzinfo=UTC)) == "stale"
+
+
+def test_early_saturday_run_is_still_fresh_late_on_sunday():
+    # 정상 주의 최악: 토요일 run이 가장 일찍(07:23Z) 뜨고 일요일 감시가 자정 직전에 돈다.
+    assert _assess(datetime(2026, 12, 26, 7, 23, tzinfo=UTC), datetime(2026, 12, 27, 23, 59, tzinfo=UTC)) == "ok"
+
+
+def test_weekday_threshold_is_not_loosened_by_the_weekend_allowance():
+    # 판정이 요일별 값 대신 가장 느슨한 84h를 쓰면 수~토 누락 감지가 이틀 늦어진다.
+    assert _assess(_at(2026, 12, 28, 20), _at(2026, 12, 30, 12)) == "stale"
+
+
+def test_threshold_day_boundary_is_utc_midnight():
+    # cron이 UTC라 요일도 UTC로 자른다. KST로 자르면 화 15:00Z부터 36h가 적용돼 늦은 화요일 run을 오탐한다.
+    expected = {
+        datetime(2026, 12, 29, 16, 0, tzinfo=UTC): 84,    # 화 16:00Z = 수 01:00 KST
+        datetime(2026, 12, 29, 23, 59, tzinfo=UTC): 84,
+        datetime(2026, 12, 30, 0, 0, tzinfo=UTC): 36,
+        datetime(2027, 1, 2, 16, 0, tzinfo=UTC): 36,      # 토 16:00Z = 일 01:00 KST
+    }
+    assert {now: healthcheck.stale_threshold_hours(now) for now in expected} == expected
+
+
+def test_alert_reports_the_threshold_the_verdict_used_across_utc_midnight(monkeypatch):
+    # 판정(화 23:59:59, 84h)과 문구가 시각을 따로 읽으면 자정을 넘긴 문구가 "허용 지연: 36시간"이 된다.
+    ticks = iter([datetime(2026, 12, 29, 23, 59, 59, tzinfo=UTC)])
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(ticks, datetime(2026, 12, 30, 0, 0, 1, tzinfo=UTC))
+
+    payload = {"workflow_runs": [
+        {"created_at": "2026-12-26T08:59:59Z", "status": "completed", "conclusion": "success"}]}
+    sent = []
+    monkeypatch.setattr(healthcheck, "datetime", _Clock)
+    monkeypatch.setattr(healthcheck, "send_telegram", lambda **kw: sent.append(kw["text"]))
+    monkeypatch.setattr(healthcheck, "BAD_VERDICT_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(
+        healthcheck.urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(payload))
+    for key in ("GITHUB_REPOSITORY", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        monkeypatch.setenv(key, "x")
+
+    assert healthcheck.main() == 1
+    assert "허용 지연: 84시간" in sent[0]
 
 
 def _cron_weekdays(expr):
@@ -302,9 +367,20 @@ def _cron_weekdays(expr):
     return {(d - 1) % 7 for d in days}
 
 
+def _scheduled_weekdays(workflow):
+    crons = re.findall(r'^\s*-\s*cron:\s*"([^"]+)"', workflow, re.M)
+    return set().union(*map(_cron_weekdays, crons))
+
+
 def test_rest_days_match_the_monitor_cron():
     # 한쪽만 바꾸면 조용히 어긋난다 — cron만 넓히면 감시가 무뎌지고, 쉬는 날만 줄이면 매주 오탐이 난다.
     workflow = (Path(__file__).parent.parent / ".github/workflows/monitor.yml").read_text()
-    cron = re.search(r'cron:\s*"([^"]+)"', workflow).group(1)
 
-    assert set(range(7)) - _cron_weekdays(cron) == healthcheck.MONITOR_OFF_WEEKDAYS
+    assert set(range(7)) - _scheduled_weekdays(workflow) == healthcheck.MONITOR_OFF_WEEKDAYS
+
+
+def test_scheduled_weekdays_ignores_commented_crons_and_unions_the_rest():
+    # 첫 cron 줄만 읽으면 주석으로 남긴 옛 줄이나 둘째 cron 줄에 속는다.
+    workflow = '    # cron: "23 4 * * 2-6"\n    - cron: "23 4 * * 2-5"\n    - cron: "0 9 * * 0"\n'
+
+    assert _scheduled_weekdays(workflow) == {1, 2, 3, 4, 6}
