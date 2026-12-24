@@ -315,6 +315,13 @@ def test_main_summary_warns_on_partial_collection_failure(monkeypatch):
     assert "특이사항 없음" not in sent[-1]
 
 
+def test_main_summary_points_to_manual_run_when_collection_aborts(monkeypatch):
+    # 토요일에 조기 종료하면 다음 예정 실행은 화요일이다 — "다음 실행에서 보정"만으로는 사흘을 기다리게 된다.
+    _, sent = _run_main(monkeypatch, collect_records=lambda key, months, *, persist: ([], [], True, []))
+
+    assert "수동 실행" in sent[-1]
+
+
 def test_main_loads_rules_before_saving_anything(monkeypatch):
     # 저장 뒤에 죽으면 재실행해도 그 거래는 '신규'가 아니라 급매·요약 줄이 영영 사라진다.
     import pytest

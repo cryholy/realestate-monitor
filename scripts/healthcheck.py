@@ -70,7 +70,7 @@ def stale_threshold_hours(now: datetime) -> int:
     쉬는 날에는 run이 생기지 않으므로 오늘(UTC) 직전에 이어진 쉬는 날 하루마다 24h를 더
     봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 24h를 주면 토요일 run
     누락이 화요일까지 묻힌다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
-    시작한다는 전제가 깔려 있다(04:23Z + 관측 지연 최대 17h).
+    시작한다는 전제가 깔려 있다(04:23Z + 지연. 보통 3~8h, 2026-12 중순에 최대 17h).
     """
     today = now.astimezone(timezone.utc).date()
     hours = STALE_THRESHOLD_HOURS + (12 if today.weekday() in MONITOR_OFF_WEEKDAYS else 0)
