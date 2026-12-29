@@ -146,35 +146,36 @@ def _geup_deals():
 
 def _patch_io(monkeypatch, *, existing=()):
     import collector
-    sent, marked = [], []
+    queued, marked = [], []
     monkeypatch.setattr(collector, "dedup_check",
                         lambda client, cands: [c for c in cands if c["dedup_key"] not in existing])
-    monkeypatch.setattr(collector, "send_telegram", lambda **kw: sent.append(kw["text"]))
+    monkeypatch.setattr(collector, "enqueue_message", lambda client, *, kind, text: queued.append((kind, text)))
     monkeypatch.setattr(collector, "mark_alert_sent", lambda client, **kw: marked.append(kw))
-    return collector, sent, marked
+    return collector, queued, marked
 
 
 def test_geupmae_alerts_sends_only_geupmae(monkeypatch):
-    collector, sent, marked = _patch_io(monkeypatch)
+    collector, queued, marked = _patch_io(monkeypatch)
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (1, 0)
-    assert len(sent) == 1
-    assert "급매 조사 신호" in sent[0]
+    assert collector.process_geupmae_alerts(None, _geup_deals(), dry_run=False) == (1, 0)
+    assert len(queued) == 1
+    kind, text = queued[0]
+    assert kind == "geupmae" and "급매 조사 신호" in text
     assert marked == [{"rule_id": "r84", "dedup_key": "geupmae:g1", "alert_type": "geupmae"}]
 
 
 def test_geupmae_alerts_respects_dedup(monkeypatch):
-    collector, sent, marked = _patch_io(monkeypatch, existing={"geupmae:g1"})
+    collector, queued, marked = _patch_io(monkeypatch, existing={"geupmae:g1"})
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (0, 0)
-    assert sent == [] and marked == []
+    assert collector.process_geupmae_alerts(None, _geup_deals(), dry_run=False) == (0, 0)
+    assert queued == [] and marked == []
 
 
 def test_geupmae_alerts_dry_run_sends_nothing(monkeypatch):
-    collector, sent, marked = _patch_io(monkeypatch)
+    collector, queued, marked = _patch_io(monkeypatch)
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=True) == (0, 0)
-    assert sent == [] and marked == []
+    assert collector.process_geupmae_alerts(None, _geup_deals(), dry_run=True) == (0, 0)
+    assert queued == [] and marked == []
 
 
 def test_find_new_records_collapses_duplicate_ids_keeping_last():
@@ -204,8 +205,7 @@ def _run_main(monkeypatch, **overrides):
     import collector
 
     rec, rule = _REC, _RULE
-    for k in ("MOLIT_SERVICE_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-              "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
+    for k in ("MOLIT_SERVICE_KEY", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
         monkeypatch.setenv(k, "x")
     sent = []
 
@@ -226,7 +226,7 @@ def _run_main(monkeypatch, **overrides):
         "dedup_check": lambda client, cands: cands,
         "mark_alert_sent": lambda client, **kw: None,
         "refresh_materialized_views": lambda client: None,
-        "send_telegram": lambda **kw: sent.append(kw["text"]),
+        "enqueue_message": lambda client, *, kind, text: sent.append(text),
     } | overrides
     monkeypatch.setattr(sys, "argv", ["collector.py"])
     for name, fn in patches.items():
@@ -348,12 +348,12 @@ def test_main_watchlist_failure_still_sends_summary(monkeypatch):
 def test_main_reports_geupmae_send_failure(monkeypatch):
     sent = []
 
-    def flaky_send(**kw):
-        if "급매 조사 신호" in kw["text"]:
-            raise RuntimeError("429 Too Many Requests")
-        sent.append(kw["text"])
+    def flaky_enqueue(client, *, kind, text):
+        if kind == "geupmae":
+            raise RuntimeError("insert 5xx")
+        sent.append(text)
 
-    code, _ = _run_main(monkeypatch, send_telegram=flaky_send)
+    code, _ = _run_main(monkeypatch, enqueue_message=flaky_enqueue)
 
     assert code == 0
     assert sent[-1].startswith("⚠️ 알림 단계 실패: 급매 발송 1건")
@@ -361,11 +361,11 @@ def test_main_reports_geupmae_send_failure(monkeypatch):
 
 def test_main_summary_send_failure_exits_nonzero(monkeypatch):
     # 요약은 유일한 하트비트 — 실패를 0으로 끝내면 텔레그램이 고장 나도 어떤 감시도 울리지 않는다.
-    def send(**kw):
-        if "일일 모니터링 보고" in kw["text"]:
-            raise RuntimeError("403 bot was kicked")
+    def enqueue(client, *, kind, text):
+        if kind == "summary":
+            raise RuntimeError("insert 5xx")
 
-    code, _ = _run_main(monkeypatch, send_telegram=send)
+    code, _ = _run_main(monkeypatch, enqueue_message=enqueue)
 
     assert code == 1
 
@@ -434,17 +434,28 @@ def test_district_codes_match_sql_seed():
     assert set(re.findall(r"\('(\d{5})',\s*'", sql)) == {cd for cd, _ in DISTRICT_LAWD_CDS}
 
 
-def test_mark_failure_after_send_counts_as_sent(monkeypatch):
-    # 메시지는 이미 나갔다 — '발송 실패'로 세면 요약이 사실과 반대로 읽힌다.
-    collector, sent, _ = _patch_io(monkeypatch)
+def test_mark_failure_after_enqueue_counts_as_queued(monkeypatch):
+    # 메시지는 이미 대기열에 들어가 09:00에 나간다 — '발송 실패'로 세면 요약이 사실과 반대로 읽힌다.
+    collector, queued, _ = _patch_io(monkeypatch)
 
     def boom(client, **kw):
         raise RuntimeError("insert 5xx")
 
     monkeypatch.setattr(collector, "mark_alert_sent", boom)
 
-    assert collector.process_geupmae_alerts(None, "T", "C", _geup_deals(), dry_run=False) == (1, 0)
-    assert len(sent) == 1
+    assert collector.process_geupmae_alerts(None, _geup_deals(), dry_run=False) == (1, 0)
+    assert len(queued) == 1
+
+
+def test_main_runs_without_telegram_credentials(monkeypatch):
+    # 수집은 텔레그램을 더 쓰지 않는다 — 봇 토큰을 계속 요구하면 수집 단계에 불필요한 비밀이 남는다.
+    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        monkeypatch.delenv(k, raising=False)
+
+    code, sent = _run_main(monkeypatch)
+
+    assert code == 0
+    assert "일일 모니터링 보고" in sent[-1]
 
 
 def test_collect_records_can_skip_recent_months():

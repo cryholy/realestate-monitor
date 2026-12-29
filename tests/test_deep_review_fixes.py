@@ -149,11 +149,7 @@ def _run_main(dry: bool):
             persist("rent_records", [])
         return [sale], [], False, []
 
-    env = {
-        "MOLIT_SERVICE_KEY": "k", "TELEGRAM_BOT_TOKEN": "t",
-        "TELEGRAM_CHAT_ID": "c", "SUPABASE_URL": "u",
-        "SUPABASE_SERVICE_ROLE_KEY": "s",
-    }
+    env = {"MOLIT_SERVICE_KEY": "k", "SUPABASE_URL": "u", "SUPABASE_SERVICE_ROLE_KEY": "s"}
 
     with (
         patch.object(C, "load_dotenv", lambda *a, **k: None),
@@ -162,7 +158,7 @@ def _run_main(dry: bool):
         patch.object(C, "collect_records", fake_collect),
         patch.object(C, "find_new_records", lambda c, t, r: r),
         patch.object(C, "load_alert_rules", lambda c: []),
-        patch.object(C, "send_telegram", lambda **k: None),
+        patch.object(C, "enqueue_message") as enq,
         patch.object(C, "upsert_records") as up,
         patch.object(C, "refresh_materialized_views") as rf,
         patch.dict(os.environ, env),
@@ -170,21 +166,23 @@ def _run_main(dry: bool):
     ):
         rc = C.main()
 
-    return up.call_count, rf.call_count, rc
+    return up.call_count, rf.call_count, rc, enq.call_count
 
 
 def test_m5_dry_run_skips_upsert_and_refresh():
-    up, rf, rc = _run_main(dry=True)
+    up, rf, rc, enq = _run_main(dry=True)
     assert rc == 0
     assert up == 0, "dry-run이 DB upsert를 호출했다"
     assert rf == 0, "dry-run이 MV refresh를 호출했다"
+    assert enq == 0, "dry-run이 알림을 대기열에 넣었다"
 
 
 def test_m5_normal_run_does_upsert_and_refresh():
-    up, rf, rc = _run_main(dry=False)
+    up, rf, rc, enq = _run_main(dry=False)
     assert rc == 0
     assert up > 0
     assert rf == 1
+    assert enq == 1, "요약이 대기열에 들어가지 않았다"
 
 
 # ── m6 표시버그: 음수 format_won ─────────────────────────────────────────

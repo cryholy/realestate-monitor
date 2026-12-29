@@ -1,6 +1,7 @@
 """부동산 매매·전월세 일일 수집·트리거·알림 메인 엔트리.
 
-GitHub Actions cron이 호출. 또는 로컬에서 수동 실행:
+Supabase pg_cron이 화~토 05:30 KST에 monitor.yml을 디스패치해 호출한다(sql/012). 알림은 바로
+보내지 않고 outbox 대기열에 쌓으며, send.yml이 09:00 KST에 보낸다. 또는 로컬에서 수동 실행:
   python3.11 collector.py
   python3.11 collector.py --dry-run
   python3.11 collector.py --backfill-months 12
@@ -23,6 +24,7 @@ from lib.db import (
     upsert_records,
     load_alert_rules,
     dedup_check,
+    enqueue_message,
     mark_alert_sent,
     query_median_sale_price,
     query_median_jeonse_deposit,
@@ -34,7 +36,6 @@ from lib.notifier import (
     format_geupmae_message,
     format_watched_section,
     format_summary_message,
-    send_telegram,
 )
 from lib.triggers import (
     evaluate_price_threshold,
@@ -266,30 +267,28 @@ def find_new_records(client, table: str, candidate_records: list[dict]) -> list[
     return [r for r in candidate_records if r["id"] not in existing]
 
 
-def _deliver(client, bot_token: str, chat_id: str, msg: str, *,
+def _deliver(client, msg: str, *, kind: str,
              rule_id, dedup_key: str, alert_type: str, label: str) -> tuple[int, int]:
-    """(발송 1/0, 실패 1/0). 매매가·급매는 새 거래로만 평가돼 발송 실패가 재발송되지 않는다(전세가율은 실행마다 재평가)."""
+    """(대기열 1/0, 실패 1/0). 매매가·급매는 새 거래로만 평가돼 실패분이 다시 쌓이지 않는다(전세가율은 실행마다 재평가)."""
     try:
-        send_telegram(token=bot_token, chat_id=chat_id, text=msg)
+        enqueue_message(client, kind=kind, text=msg)
     except Exception as e:
-        logger.error("%s 알림 발송 실패: %s", label, e)
+        logger.error("%s 알림 대기열 저장 실패: %s", label, e)
         return 0, 1
     try:
         mark_alert_sent(client, rule_id=rule_id, dedup_key=dedup_key, alert_type=alert_type)
     except Exception as e:
-        logger.error("%s 알림은 나갔으나 발송 기록 실패(재평가되면 중복 발송 가능): %s", label, e)
+        logger.error("%s 알림은 대기열에 들어갔으나 발송 기록 실패(재평가되면 중복 발송 가능): %s", label, e)
     return 1, 0
 
 
 def process_price_alerts(
     client,
-    bot_token: str,
-    chat_id: str,
     new_sales: list[dict],
     rules: list[dict],
     dry_run: bool,
 ) -> tuple[int, int]:
-    """가격 임계값 도달 후보 평가 → dedup → 발송. (발송, 실패) 건수."""
+    """가격 임계값 도달 후보 평가 → dedup → 대기열. (대기열, 실패) 건수."""
     candidates = evaluate_price_threshold(new_sales, rules)
     if not candidates:
         return 0, 0
@@ -322,7 +321,7 @@ def process_price_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=c.rule_id,
+        sent, failed = _deliver(client, msg, kind="price", rule_id=c.rule_id,
                                 dedup_key=c.dedup_key, alert_type=c.alert_type, label="매매가")
         sent_count += sent
         failed_count += failed
@@ -332,12 +331,10 @@ def process_price_alerts(
 
 def process_geupmae_alerts(
     client,
-    bot_token: str,
-    chat_id: str,
     deals: list[WatchedDeal],
     dry_run: bool,
 ) -> tuple[int, int]:
-    """관심단지 새 거래 중 급매(자기 시세 −8% 이하) → dedup → 발송. (발송, 실패) 건수."""
+    """관심단지 새 거래 중 급매(자기 시세 −8% 이하) → dedup → 대기열. (대기열, 실패) 건수."""
     candidates = [d for d in deals if d.label == "geupmae"]
     if not candidates:
         return 0, 0
@@ -360,7 +357,7 @@ def process_geupmae_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=d.rule["id"],
+        sent, failed = _deliver(client, msg, kind="geupmae", rule_id=d.rule["id"],
                                 dedup_key=d.dedup_key, alert_type=d.alert_type, label="급매")
         sent_count += sent
         failed_count += failed
@@ -370,13 +367,11 @@ def process_geupmae_alerts(
 
 def process_jeonse_alerts(
     client,
-    bot_token: str,
-    chat_id: str,
     rules: list[dict],
     today: str,
     dry_run: bool,
 ) -> tuple[int, int]:
-    """전세가율 임계값 도달 후보 평가 → dedup → 발송. (발송, 실패) 건수."""
+    """전세가율 임계값 도달 후보 평가 → dedup → 대기열. (대기열, 실패) 건수."""
     candidates = evaluate_jeonse_ratio(
         rules=rules,
         median_sale_fn=partial(query_median_sale_price, client),
@@ -414,7 +409,7 @@ def process_jeonse_alerts(
             logger.info("[DRY-RUN] would send: %s", msg.replace("\n", " | "))
             continue
 
-        sent, failed = _deliver(client, bot_token, chat_id, msg, rule_id=c.rule_id,
+        sent, failed = _deliver(client, msg, kind="jeonse", rule_id=c.rule_id,
                                 dedup_key=c.dedup_key, alert_type=c.alert_type, label="전세가율")
         sent_count += sent
         failed_count += failed
@@ -449,15 +444,11 @@ def main() -> int:
         load_dotenv(here / ".env")
 
     service_key = os.environ.get("MOLIT_SERVICE_KEY", "").strip()
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     supabase_url = os.environ.get("SUPABASE_URL", "").strip()
     supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
     missing = [k for k, v in [
         ("MOLIT_SERVICE_KEY", service_key),
-        ("TELEGRAM_BOT_TOKEN", bot_token),
-        ("TELEGRAM_CHAT_ID", chat_id),
         ("SUPABASE_URL", supabase_url),
         ("SUPABASE_SERVICE_ROLE_KEY", supabase_key),
     ] if not v]
@@ -522,14 +513,13 @@ def main() -> int:
             failed_stages.append(f"{stage} 발송 {failed}건")
         return sent
 
-    price_sent = guarded("매매가", process_price_alerts, client, bot_token, chat_id, new_sales, rules, args.dry_run)
+    price_sent = guarded("매매가", process_price_alerts, client, new_sales, rules, args.dry_run)
     deals = attempt("관심단지 평가", evaluate_watched_deals, new_sales, rules,
                     partial(query_watch_reference, client), default=[])
-    geupmae_sent = guarded("급매", process_geupmae_alerts, client, bot_token, chat_id, deals, args.dry_run)
-    jeonse_sent = guarded("전세가율", process_jeonse_alerts, client, bot_token, chat_id, rules, today_iso,
-                          args.dry_run)
+    geupmae_sent = guarded("급매", process_geupmae_alerts, client, deals, args.dry_run)
+    jeonse_sent = guarded("전세가율", process_jeonse_alerts, client, rules, today_iso, args.dry_run)
 
-    logger.info("발송 완료: price %d건, 급매 %d건, jeonse %d건 (관심단지 새 거래 %d건)",
+    logger.info("대기열 저장 완료: price %d건, 급매 %d건, jeonse %d건 (관심단지 새 거래 %d건)",
                 price_sent, geupmae_sent, jeonse_sent, len(deals))
 
     summary = format_summary_message(
@@ -561,15 +551,15 @@ def main() -> int:
         logger.info("[DRY-RUN] would send summary: %s", summary.replace("\n", " | "))
     else:
         try:
-            send_telegram(token=bot_token, chat_id=chat_id, text=summary)
+            enqueue_message(client, kind="summary", text=summary)
         except Exception as e:
-            logger.error("요약 알림 발송 실패: %s", e)
+            logger.error("요약 알림 대기열 저장 실패: %s", e)
             summary_failed = True
 
     if not args.dry_run:
         refresh_materialized_views(client)
 
-    # 요약은 유일한 하트비트 — 텔레그램이 고장 나면 Actions 실패 메일로라도 알린다.
+    # 요약은 유일한 하트비트 — 대기열에 못 넣으면 Actions 실패(healthcheck)와 09:00 수집 누락 경고로 알린다.
     return 1 if summary_failed else 0
 
 
