@@ -117,6 +117,19 @@ def test_send_telegram_success(mock_post):
 
 
 @patch("lib.notifier.requests.post")
+def test_send_telegram_silent_disables_notification(mock_post):
+    # 밤 감시 경보는 소리 없이 남긴다(사용자 결정) — 기본은 지금처럼 소리 있음.
+    mock_post.return_value.status_code = 200
+
+    send_telegram(token="X", chat_id="1", text="hi")
+    send_telegram(token="X", chat_id="1", text="hi", silent=True)
+
+    first, second = (c.kwargs["json"] for c in mock_post.call_args_list)
+    assert first["disable_notification"] is False
+    assert second["disable_notification"] is True
+
+
+@patch("lib.notifier.requests.post")
 def test_send_telegram_failure_raises(mock_post):
     mock_post.return_value.status_code = 500
     mock_post.return_value.text = "Server Error"

@@ -208,8 +208,8 @@ def format_summary_message(
     return "\n".join(lines)
 
 
-def send_telegram(*, token: str, chat_id: str, text: str) -> None:
-    """텔레그램 봇 메시지 전송. 실패 시 RuntimeError."""
+def send_telegram(*, token: str, chat_id: str, text: str, silent: bool = False) -> None:
+    """텔레그램 봇 메시지 전송. silent면 소리·진동 없이 도착한다. 실패 시 RuntimeError."""
     url = TELEGRAM_API.format(token=token)
     try:
         resp = requests.post(
@@ -218,6 +218,7 @@ def send_telegram(*, token: str, chat_id: str, text: str) -> None:
                 "chat_id": chat_id,
                 "text": text,
                 "disable_web_page_preview": True,
+                "disable_notification": silent,
             },
             timeout=15,
         )

@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts import healthcheck
 from scripts.healthcheck import evaluate_health
+from tests._cron import cron_weekdays, job_schedule
 
 UTC = timezone.utc
 NOW = datetime(2026, 6, 16, 9, 30, tzinfo=UTC)
@@ -91,9 +92,9 @@ def test_fetch_picks_newest_even_when_response_is_unsorted(monkeypatch):
     payload = {
         "workflow_runs": [
             {"created_at": "2026-09-14T15:20:35Z", "status": "completed",
-             "conclusion": "success"},
+             "conclusion": "success", "display_title": "monitor (cron)"},
             {"created_at": "2026-09-28T17:06:58Z", "status": "completed",
-             "conclusion": "success"},
+             "conclusion": "success", "display_title": "monitor (cron)"},
         ]
     }
     monkeypatch.setattr(
@@ -101,7 +102,7 @@ def test_fetch_picks_newest_even_when_response_is_unsorted(monkeypatch):
         lambda req, timeout=None: _FakeResponse(payload),
     )
 
-    latest = healthcheck.fetch_latest_scheduled_run(repo="o/r", token="t")
+    latest = healthcheck.fetch_latest_cron_run(repo="o/r", token="t", workflow="monitor.yml")
 
     assert latest["created_at"] == datetime(2026, 9, 28, 17, 6, 58, tzinfo=UTC)
 
@@ -120,10 +121,31 @@ def test_fetch_requests_a_window_not_a_single_run(monkeypatch):
 
     monkeypatch.setattr(healthcheck.urllib.request, "urlopen", _fake_urlopen)
 
-    healthcheck.fetch_latest_scheduled_run(repo="o/r", token="t")
+    healthcheck.fetch_latest_cron_run(repo="o/r", token="t", workflow="monitor.yml")
 
-    per_page = int(parse_qs(urlparse(seen["url"]).query)["per_page"][0])
-    assert per_page > 1
+    query = parse_qs(urlparse(seen["url"]).query)
+    assert int(query["per_page"][0]) > 1
+    assert query["event"] == ["workflow_dispatch"], "자동 run은 이제 pg_cron이 workflow_dispatch로 띄운다"
+
+
+def test_fetch_ignores_manual_runs(monkeypatch):
+    # 수동 /rem-run이 자동 run으로 집계되면 pg_cron·토큰 고장이 수동 실행에 가려진다.
+    payload = {"workflow_runs": [
+        {"created_at": "2026-12-29T09:00:00Z", "status": "completed", "conclusion": "success",
+         "display_title": "monitor (manual)"},
+        {"created_at": "2026-12-28T20:30:05Z", "status": "completed", "conclusion": "success",
+         "display_title": "monitor (cron)"},
+    ]}
+    monkeypatch.setattr(
+        healthcheck.urllib.request, "urlopen",
+        lambda req, timeout=None: _FakeResponse(payload),
+    )
+
+    latest = healthcheck.fetch_latest_cron_run(repo="o/r", token="t", workflow="monitor.yml")
+    assert latest["created_at"] == datetime(2026, 12, 28, 20, 30, 5, tzinfo=UTC)
+
+    payload["workflow_runs"].pop()
+    assert healthcheck.fetch_latest_cron_run(repo="o/r", token="t", workflow="monitor.yml") is None
 
 
 def test_fetch_survives_a_malformed_run_in_the_window(monkeypatch):
@@ -135,12 +157,12 @@ def test_fetch_survives_a_malformed_run_in_the_window(monkeypatch):
     """
     payload = {
         "workflow_runs": [
-            {"status": "completed", "conclusion": "success"},  # created_at 없음
-            {"created_at": None, "status": "completed", "conclusion": "success"},
+            {"status": "completed", "conclusion": "success", "display_title": "monitor (cron)"},  # created_at 없음
+            {"created_at": None, "status": "completed", "conclusion": "success", "display_title": "monitor (cron)"},
             {"created_at": "not-a-timestamp", "status": "completed",
-             "conclusion": "success"},
+             "conclusion": "success", "display_title": "monitor (cron)"},
             {"created_at": "2026-09-28T17:06:58Z", "status": "completed",
-             "conclusion": "success"},
+             "conclusion": "success", "display_title": "monitor (cron)"},
         ]
     }
     monkeypatch.setattr(
@@ -148,7 +170,7 @@ def test_fetch_survives_a_malformed_run_in_the_window(monkeypatch):
         lambda req, timeout=None: _FakeResponse(payload),
     )
 
-    latest = healthcheck.fetch_latest_scheduled_run(repo="o/r", token="t")
+    latest = healthcheck.fetch_latest_cron_run(repo="o/r", token="t", workflow="monitor.yml")
 
     assert latest["created_at"] == datetime(2026, 9, 28, 17, 6, 58, tzinfo=UTC)
 
@@ -163,7 +185,7 @@ def test_bad_verdict_is_reconfirmed_before_alerting():
     results = [_run(352), _run(12)]  # 1차 부분결과 → stale, 2차 정상 → ok
     calls = []
 
-    def fake_fetch(*, repo, token):
+    def fake_fetch(**_):
         calls.append(1)
         return results.pop(0)
 
@@ -184,26 +206,14 @@ def test_main_does_not_alert_when_requery_clears_the_verdict(monkeypatch):
     """
     now = datetime.now(timezone.utc)
 
-    def _payload(hours_ago):
-        ts = (now - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return {"workflow_runs": [
-            {"created_at": ts, "status": "completed", "conclusion": "success"},
-        ]}
+    def ts(hours_ago):
+        return (now - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    payloads = [_payload(352), _payload(12)]  # 1차 부분결과 → stale, 2차 정상
-    sent = []
-
-    monkeypatch.setattr(healthcheck, "send_telegram", lambda **kw: sent.append(kw))
-    monkeypatch.setattr(healthcheck, "BAD_VERDICT_RETRY_DELAY_S", 0)
-    monkeypatch.setattr(
-        healthcheck.urllib.request, "urlopen",
-        lambda req, timeout=None: _FakeResponse(payloads.pop(0)),
-    )
-    for key, value in {
-        "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t",
-        "TELEGRAM_BOT_TOKEN": "b", "TELEGRAM_CHAT_ID": "c",
-    }.items():
-        monkeypatch.setenv(key, value)
+    sent = _main_env(monkeypatch)
+    _serve(monkeypatch, {
+        "monitor.yml": [_runs("monitor.yml", ts(352)), _runs("monitor.yml", ts(12))],  # 1차 부분결과 → stale, 2차 정상
+        "send.yml": _runs("send.yml", ts(12)),
+    })
 
     rc = healthcheck.main()
 
@@ -215,7 +225,7 @@ def test_persistent_bad_verdict_still_alerts():
     """재조회가 진짜 장애를 삼키면 안 된다 — 전부 stale이면 그대로 알린다."""
     calls = []
 
-    def fake_fetch(*, repo, token):
+    def fake_fetch(**_):
         calls.append(1)
         return _run(352)
 
@@ -232,7 +242,7 @@ def test_ok_verdict_does_not_requery():
     """정상 경로는 비용이 0이어야 한다 — 매일 도는 감시에 API 호출을 3배로 쓰지 않는다."""
     calls = []
 
-    def fake_fetch(*, repo, token):
+    def fake_fetch(**_):
         calls.append(1)
         return _run(12)
 
@@ -251,41 +261,39 @@ def test_failed_alert_warns_that_rerun_cannot_recover_new_trades():
     assert "재실행해도" in text and "복구되지 않" in text
 
 
-def _at(y, m, d, hour=12):
-    return datetime(y, m, d, hour, tzinfo=UTC)
+def _at(y, m, d, hour=12, minute=0):
+    return datetime(y, m, d, hour, minute, tzinfo=UTC)
 
 
 def test_stale_threshold_by_weekday():
-    # 쉬는 날에는 기다릴 run이 없어 12h씩만 더 봐준다(24h면 토요일 누락이 화요일까지 묻힌다).
-    # 화요일은 그날 run이 뜨기 전까지 토요일 run이 최신이라 이틀을 통째로 더한다. 수~토는 종전 36h.
+    # 쉬는 날(UTC 토·일 = KST 일·월 새벽 무수집)에는 기다릴 run이 없어 12h씩만 더 봐준다(24h면 금요일 run 누락이 월요일 밤까지 묻힌다).
+    # 월요일은 그날 20:30Z run이 뜨기 전까지 금요일 run이 최신이라 이틀을 통째로 더한다. 화~금은 종전 36h.
     expected = {
-        _at(2026, 12, 27): 48,   # 일
-        _at(2026, 12, 28): 72,   # 월
-        _at(2026, 12, 29): 84,   # 화 — 화요일 run이 아직 안 떴을 수 있다
+        _at(2026, 12, 27): 72,   # 일
+        _at(2026, 12, 28): 84,   # 월 — 월요일 run(20:30Z)이 아직 안 떴을 수 있다
+        _at(2026, 12, 29): 36,   # 화
         _at(2026, 12, 30): 36,   # 수
         _at(2026, 12, 31): 36,   # 목
         _at(2027, 1, 1): 36,     # 금
-        _at(2027, 1, 2): 36,     # 토
+        _at(2027, 1, 2): 48,     # 토
     }
     assert {now: healthcheck.stale_threshold_hours(now) for now in expected} == expected
 
 
-def test_saturday_run_is_not_stale_on_tuesday_before_monitor_starts():
-    # 화~토 cron 전환 직후 매주 났을 오탐: 화요일 run이 지연돼 아직 안 떴고 토요일 run이 72h 묵었다.
-    saturday_run = {"created_at": _at(2026, 12, 26, 10), "status": "completed", "conclusion": "success"}
+def test_send_threshold_has_no_rest_days():
+    # send는 매일 돈다 — 쉬는 날 보정이 붙으면 pg_cron·토큰 고장 감지가 사흘까지 늦어진다.
+    assert {healthcheck.stale_threshold_hours(_at(2026, 12, d), frozenset()) for d in range(25, 32)} == {36}
 
-    _, verdict, _ = healthcheck.assess_health(
-        repo="o/r", token="t", fetch=lambda *, repo, token: saturday_run,
-        now_fn=lambda: _at(2026, 12, 29, 10), sleep=lambda _s: None,
-    )
 
-    assert verdict == "ok"
+def test_friday_run_is_not_stale_on_monday_before_monitor_starts():
+    # 월요일 run(20:30Z) 직전: 금요일 run이 72h 가까이 묵었지만 쉬는 이틀 때문이다.
+    assert _assess(_at(2026, 12, 25, 20, 30), _at(2026, 12, 28, 20)) == "ok"
 
 
 def test_stale_alert_states_the_allowance_that_was_actually_applied():
     # 84h 기준으로 판정해 놓고 "허용 지연: 36시간"이라고 알리면 읽는 사람이 판정을 재현할 수 없다.
     text = healthcheck.build_alert_text(
-        "stale", {"created_at": _at(2026, 12, 25, 10)}, 96, now=_at(2026, 12, 29, 10), repo="o/r")
+        "stale", {"created_at": _at(2026, 12, 24, 10)}, 96, now=_at(2026, 12, 28, 10), repo="o/r")
 
     assert "허용 지연: 84시간" in text
     assert "일·월" in text, "쉬는 날을 뺀 실제 공백을 읽는 사람이 계산할 수 없다"
@@ -296,91 +304,142 @@ def test_never_alert_does_not_claim_a_daily_schedule():
     assert "매일" not in healthcheck.build_alert_text("never", None, None, now=_at(2026, 12, 29), repo="o/r")
 
 
+def test_send_alert_names_the_send_workflow():
+    text = healthcheck.build_alert_text(
+        "stale", {"created_at": _at(2026, 12, 27, 0)}, 40, now=_at(2026, 12, 28, 16), repo="o/r",
+        workflow="send.yml")
+
+    assert "알림 발송" in text and "매일 09:00" in text
+    assert "gh workflow run send.yml" in text
+    assert "github_dispatch_token" in text, "자동 실행이 멈추는 가장 흔한 원인은 pg_cron·토큰이다"
+    assert "일·월" not in text
+
+
+def test_failed_send_alert_says_the_queue_carries_over():
+    text = healthcheck.build_alert_text(
+        "failed", _run(1, conclusion="failure"), 1, now=NOW, repo="o/r", workflow="send.yml")
+
+    assert "send.yml" in text and "다음 발송 때 이어서" in text
+
+
 def _assess(latest_at, now):
     run = {"created_at": latest_at, "status": "completed", "conclusion": "success"}
     _, verdict, _ = healthcheck.assess_health(
-        repo="o/r", token="t", fetch=lambda *, repo, token: run,
+        repo="o/r", token="t", fetch=lambda **_: run,
         now_fn=lambda: now, sleep=lambda _s: None,
     )
     return verdict
 
 
-def test_missed_saturday_run_is_caught_on_sunday():
-    # 금요일 run이 최신으로 남은 채 일요일이 됐다 — 화요일까지 묻히면 금요일 신고분 알림이 사흘 밀린다.
-    assert _assess(_at(2026, 12, 25, 9), datetime(2026, 12, 27, 14, 7, tzinfo=UTC)) == "stale"
+def test_missed_friday_run_is_caught_on_monday():
+    # 목요일 run이 최신인 채 월요일이 됐다 = 토요일 KST 새벽 수집이 빠졌다. 그날은 09:00 발송의 누락 경고가 먼저 알린다.
+    assert _assess(_at(2026, 12, 24, 20, 30), _at(2026, 12, 28, 12)) == "stale"
 
 
-def test_early_saturday_run_is_still_fresh_late_on_sunday():
-    # 정상 주의 최악: 토요일 run이 가장 일찍(07:23Z) 뜨고 일요일 감시가 자정 직전에 돈다.
-    assert _assess(datetime(2026, 12, 26, 7, 23, tzinfo=UTC), datetime(2026, 12, 27, 23, 59, tzinfo=UTC)) == "ok"
+def test_friday_run_is_still_fresh_late_on_sunday():
+    assert _assess(_at(2026, 12, 25, 20, 30), datetime(2026, 12, 27, 23, 59, tzinfo=UTC)) == "ok"
 
 
 def test_weekday_threshold_is_not_loosened_by_the_weekend_allowance():
-    # 판정이 요일별 값 대신 가장 느슨한 84h를 쓰면 수~토 누락 감지가 이틀 늦어진다.
+    # 판정이 요일별 값 대신 가장 느슨한 84h를 쓰면 화~금 누락 감지가 이틀 늦어진다.
     assert _assess(_at(2026, 12, 28, 20), _at(2026, 12, 30, 12)) == "stale"
 
 
 def test_threshold_day_boundary_is_utc_midnight():
-    # cron이 UTC라 요일도 UTC로 자른다. KST로 자르면 화 15:00Z부터 36h가 적용돼 늦은 화요일 run을 오탐한다.
+    # pg_cron이 UTC라 요일도 UTC로 자른다. KST로 자르면 월 15:00Z부터 36h가 적용돼 월요일 run 전에 금요일 run을 오탐한다.
     expected = {
-        datetime(2026, 12, 29, 16, 0, tzinfo=UTC): 84,    # 화 16:00Z = 수 01:00 KST
-        datetime(2026, 12, 29, 23, 59, tzinfo=UTC): 84,
-        datetime(2026, 12, 30, 0, 0, tzinfo=UTC): 36,
-        datetime(2027, 1, 2, 16, 0, tzinfo=UTC): 36,      # 토 16:00Z = 일 01:00 KST
+        datetime(2026, 12, 28, 16, 0, tzinfo=UTC): 84,    # 월 16:00Z = 화 01:00 KST
+        datetime(2026, 12, 28, 23, 59, tzinfo=UTC): 84,
+        datetime(2026, 12, 29, 0, 0, tzinfo=UTC): 36,
+        datetime(2027, 1, 2, 16, 0, tzinfo=UTC): 48,      # 토 16:00Z = 일 01:00 KST
     }
     assert {now: healthcheck.stale_threshold_hours(now) for now in expected} == expected
 
 
-def test_alert_reports_the_threshold_the_verdict_used_across_utc_midnight(monkeypatch):
-    # 판정(화 23:59:59, 84h)과 문구가 시각을 따로 읽으면 자정을 넘긴 문구가 "허용 지연: 36시간"이 된다.
-    ticks = iter([datetime(2026, 12, 29, 23, 59, 59, tzinfo=UTC)])
+_TITLE = {"monitor.yml": "monitor (cron)", "send.yml": "send (cron)"}
+
+
+def _runs(workflow, *created_at):
+    return {"workflow_runs": [
+        {"created_at": c, "status": "completed", "conclusion": "success", "display_title": _TITLE[workflow]}
+        for c in created_at]}
+
+
+def _serve(monkeypatch, payloads):
+    """urlopen 대역 — URL의 워크플로 파일명으로 응답을 고른다. 값이 list면 호출마다 하나씩 꺼낸다."""
+    def _fake_urlopen(req, timeout=None):
+        (wf,) = [w for w in _TITLE if f"/workflows/{w}/" in req.full_url]
+        p = payloads[wf]
+        return _FakeResponse(p.pop(0) if isinstance(p, list) else p)
+
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", _fake_urlopen)
+
+
+def _main_env(monkeypatch):
+    sent = []
+    monkeypatch.setattr(healthcheck, "send_telegram", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(healthcheck, "BAD_VERDICT_RETRY_DELAY_S", 0)
+    for key in ("GITHUB_REPOSITORY", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        monkeypatch.setenv(key, "x")
+    return sent
+
+
+def _freeze(monkeypatch, *ticks):
+    it = iter(ticks)
 
     class _Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return next(ticks, datetime(2026, 12, 30, 0, 0, 1, tzinfo=UTC))
+            return next(it, ticks[-1])
 
-    payload = {"workflow_runs": [
-        {"created_at": "2026-12-26T08:59:59Z", "status": "completed", "conclusion": "success"}]}
-    sent = []
     monkeypatch.setattr(healthcheck, "datetime", _Clock)
-    monkeypatch.setattr(healthcheck, "send_telegram", lambda **kw: sent.append(kw["text"]))
-    monkeypatch.setattr(healthcheck, "BAD_VERDICT_RETRY_DELAY_S", 0)
-    monkeypatch.setattr(
-        healthcheck.urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(payload))
-    for key in ("GITHUB_REPOSITORY", "GH_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
-        monkeypatch.setenv(key, "x")
+
+
+def test_alert_reports_the_threshold_the_verdict_used_across_utc_midnight(monkeypatch):
+    # 판정(월 23:59:59, 84h)과 문구가 시각을 따로 읽으면 자정을 넘긴 문구가 "허용 지연: 36시간"이 된다.
+    _freeze(monkeypatch, datetime(2026, 12, 28, 23, 59, 59, tzinfo=UTC), datetime(2026, 12, 29, 0, 0, 1, tzinfo=UTC))
+    sent = _main_env(monkeypatch)
+    _serve(monkeypatch, {"monitor.yml": _runs("monitor.yml", "2026-12-25T08:59:59Z"),
+                         "send.yml": _runs("send.yml", "2026-12-28T00:00:30Z")})
 
     assert healthcheck.main() == 1
-    assert "허용 지연: 84시간" in sent[0]
+    assert len(sent) == 1
+    assert "허용 지연: 84시간" in sent[0]["text"]
 
 
-def _cron_weekdays(expr):
-    """cron 요일 필드(일=0)를 date.weekday() 값(월=0) 집합으로."""
-    field = expr.split()[4]
-    if field == "*":
-        return set(range(7))
-    days = set()
-    for part in field.split(","):
-        lo, _, hi = part.partition("-")
-        days.update(range(int(lo), int(hi or lo) + 1))
-    return {(d - 1) % 7 for d in days}
+def test_quiet_hours_are_2200_to_0800_kst():
+    expected = {
+        _at(2026, 12, 29, 12, 59): False,   # 21:59 KST
+        _at(2026, 12, 29, 13): True,        # 22:00 KST
+        _at(2026, 12, 29, 22, 59): True,    # 07:59 KST
+        _at(2026, 12, 29, 23): False,       # 08:00 KST
+    }
+    assert {t: healthcheck.is_quiet_hours(t) for t in expected} == expected
 
 
-def _scheduled_weekdays(workflow):
-    crons = re.findall(r'^\s*-\s*cron:\s*"([^"]+)"', workflow, re.M)
-    return set().union(*map(_cron_weekdays, crons))
+def test_main_alerts_only_the_missing_workflow_quietly_at_night(monkeypatch):
+    # 감시는 GitHub schedule이라 밤늦게 뜨는 일이 잦다 — 22:00~08:00 KST 경보는 소리 없이 남겨 아침에 본다(사용자 결정).
+    _freeze(monkeypatch, datetime(2026, 12, 30, 14, 0, tzinfo=UTC))   # 수 23:00 KST
+    sent = _main_env(monkeypatch)
+    _serve(monkeypatch, {"monitor.yml": _runs("monitor.yml", "2026-12-29T20:30:05Z"),
+                         "send.yml": {"workflow_runs": []}})
+
+    assert healthcheck.main() == 1
+    assert len(sent) == 1
+    assert "알림 발송" in sent[0]["text"]
+    assert sent[0]["silent"] is True
 
 
-def test_rest_days_match_the_monitor_cron():
-    # 한쪽만 바꾸면 조용히 어긋난다 — cron만 넓히면 감시가 무뎌지고, 쉬는 날만 줄이면 매주 오탐이 난다.
-    workflow = (Path(__file__).parent.parent / ".github/workflows/monitor.yml").read_text()
+def test_rest_days_match_the_cron_jobs():
+    # 한쪽만 바꾸면 조용히 어긋난다 — 잡을 넓히면 감시가 무뎌지고, 쉬는 날만 줄이면 매주 오탐이 난다.
+    assert set(range(7)) - cron_weekdays(job_schedule("rem-monitor")) == healthcheck.MONITOR_OFF_WEEKDAYS
+    assert cron_weekdays(job_schedule("rem-send")) == set(range(7))
+    assert healthcheck.WATCHED["send.yml"] == frozenset()
 
-    assert set(range(7)) - _scheduled_weekdays(workflow) == healthcheck.MONITOR_OFF_WEEKDAYS
 
-
-def test_scheduled_weekdays_ignores_commented_crons_and_unions_the_rest():
-    # 첫 cron 줄만 읽으면 주석으로 남긴 옛 줄이나 둘째 cron 줄에 속는다.
-    workflow = '    # cron: "23 4 * * 2-6"\n    - cron: "23 4 * * 2-5"\n    - cron: "0 9 * * 0"\n'
-
-    assert _scheduled_weekdays(workflow) == {1, 2, 3, 4, 6}
+def test_run_names_mark_cron_runs():
+    # 감시는 run 제목으로 자동 실행을 고른다 — run-name을 바꾸면 매일 '실행 없음' 오경보가 난다.
+    for wf in healthcheck.WATCHED:
+        text = (Path(__file__).parent.parent / ".github/workflows" / wf).read_text()
+        (run_name,) = re.findall(r"^run-name:\s*(.+)$", text, re.M)
+        assert run_name.replace("${{ inputs.trigger }}", "cron") == healthcheck.cron_run_title(wf), wf

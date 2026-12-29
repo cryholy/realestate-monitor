@@ -1,16 +1,16 @@
-"""monitor.yml 자동 수집 누락/실패 감지.
+"""monitor.yml(수집)·send.yml(발송) 자동 실행 누락/실패 감지.
 
-자기 repo의 monitor.yml 최신 schedule run을 GitHub API로 조회해 두 가지를 판정한다.
-  ① 최신 run이 staleness 임계값 내에 존재하는가  → 없으면 트리거 자체가 누락
+두 워크플로는 Supabase pg_cron이 workflow_dispatch(trigger=cron)로 띄운다(sql/012). 워크플로마다
+최신 자동 run(제목 '<이름> (cron)')을 GitHub API로 조회해 두 가지를 판정한다.
+  ① 최신 run이 staleness 임계값 내에 존재하는가  → 없으면 트리거 자체가 누락(pg_cron·Vault 토큰 고장 등)
   ② 그 run이 끝났다면 conclusion == success 인가 → 아니면 실행은 됐으나 실패/취소
 
-GitHub Actions의 schedule은 정시 보장이 없어 매 실행이 수 시간씩 지연된다. 따라서
-'최신 success가 N분 이내'식 과민 임계값은 오탐을 양산한다. ②는 지연과 무관하게
-정확하므로 ①의 임계값은 넉넉히(>1일) 두고, 실제 run 실패는 ②로 당일에 잡는다.
+이 감시 자신은 일부러 GitHub schedule로 돈다 — pg_cron·토큰과 고장 경로가 달라야 그쪽이 멈춘 것을
+잡는다. 대신 수 시간씩 늦게 뜨므로 ①의 임계값은 넉넉히(>1일) 두고, 실제 run 실패는 ②로 당일에 잡는다.
 
 ②가 보는 것은 run 종료 상태뿐이다. 일부 구·종류 수집 실패와 알림 단계 실패는 run이
 성공으로 끝나므로 여기서 잡히지 않고, 텔레그램 요약 맨 위 ⚠️ 줄로만 드러난다.
-요약 발송 자체가 실패하면 monitor가 1로 끝나 ②에 걸린다.
+요약을 대기열에 넣지 못하면 monitor가 1로, 텔레그램 발송이 끝내 실패하면 send가 1로 끝나 ②에 걸린다.
 
 (주의) DB의 fetched_at은 신규 거래가 0건이면 갱신되지 않으므로 워크플로우 실행 신호로
 사용할 수 없다. 자동화 누락 감지에는 GitHub Actions run history가 단일 진실 원천.
@@ -28,23 +28,26 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from lib.notifier import send_telegram  # noqa: E402
 
 
-WORKFLOW_FILE = "monitor.yml"
 KST = timezone(timedelta(hours=9))
 
-# 실행일 간격(24h) + GitHub schedule 지터 여유(~12h). 이 안에 schedule run이
+# 실행일 간격(24h) + 이 감시 자신의 schedule 지연 여유(~12h). 이 안에 자동 run이
 # 하나도 없으면 트리거 누락으로 본다. 실제 run 실패는 conclusion 검사가 당일에 잡으므로
 # 이 값은 오탐 방지를 위해 넉넉히 둔다. 쉬는 날이 낀 날의 기준은 stale_threshold_hours 참조.
 STALE_THRESHOLD_HOURS = 36
 
-# monitor.yml cron이 쉬는 요일(UTC, date.weekday() 기준 월=0) — 일·월. 영업일 신고분이 다음날
-# 새벽에 공개돼 이 이틀은 받을 게 없다. cron과 어긋나면 test_rest_days_match_the_monitor_cron이 잡는다.
-MONITOR_OFF_WEEKDAYS = frozenset({6, 0})
+# monitor 자동 run이 없는 요일(UTC, date.weekday() 기준 월=0) — 토·일. rem-monitor 잡이 UTC 월~금 20:30
+# (= KST 화~토 05:30)에 돌아 KST 일·월 새벽엔 받을 신고분이 없다. 잡과 어긋나면 test_rest_days_match_the_cron_jobs가 잡는다.
+MONITOR_OFF_WEEKDAYS = frozenset({5, 6})
+
+# 감시 대상과 쉬는 요일. send는 매일 09:00 KST에 돈다.
+WATCHED = {"monitor.yml": MONITOR_OFF_WEEKDAYS, "send.yml": frozenset()}
 
 # run을 한 건만 받으면 그 한 건이 정말 최신인지 검증할 방법이 없다. 창을 두고 max를
 # 취하면 정렬이 깨진 응답에 면역이고, 무엇보다 받은 창 전체를 로그로 남길 수 있다.
 # 2026-09-29 그 로그가 오탐의 실체를 밝혔다 — 정렬이 깨진 게 아니라 '부분 결과'였다
-# (아래 BAD_VERDICT_RETRIES 참조). 10건이면 주 5회 cadence로 2주치.
-RUNS_WINDOW = 10
+# (아래 BAD_VERDICT_RETRIES 참조). 수동 run(/rem-run)도 같은 이벤트로 섞여 와서, 자동 run이 창 밖으로
+# 밀리지 않게 30건을 받는다.
+RUNS_WINDOW = 30
 
 # 나쁜 소식(ok가 아닌 판정)은 알리기 전에 재조회로 확인한다. 근거는 assess_health 참조.
 # ponytail: 2회×10초는 관측 표본이 적어 잡은 값이다. 워크플로 timeout은 5분이라
@@ -64,26 +67,37 @@ def humanize_delta(delta_h: float) -> str:
     return f"{hours}시간 {mins}분"
 
 
-def stale_threshold_hours(now: datetime) -> int:
-    """now 시점에 허용하는 최신 run의 나이(시간). 일 48 · 월 72 · 화 84 · 수~토 36.
+def cron_run_title(workflow: str) -> str:
+    """pg_cron이 띄운 run의 제목. 워크플로 run-name이 '<이름> (${{ inputs.trigger }})'다."""
+    return f"{workflow.removesuffix('.yml')} (cron)"
+
+
+def is_quiet_hours(now: datetime) -> bool:
+    """22:00~08:00 KST — 이때 경보는 소리 없이 보낸다(사용자 결정 2026-12-29)."""
+    hour = now.astimezone(KST).hour
+    return hour >= 22 or hour < 8
+
+
+def stale_threshold_hours(now: datetime, off_weekdays: frozenset[int] = MONITOR_OFF_WEEKDAYS) -> int:
+    """now 시점에 허용하는 최신 run의 나이(시간). monitor는 토 48 · 일 72 · 월 84 · 화~금 36, 매일 도는 send는 36.
 
     쉬는 날에는 run이 생기지 않으므로 오늘(UTC) 직전에 이어진 쉬는 날 하루마다 24h를 더
-    봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 24h를 주면 토요일 run
-    누락이 화요일까지 묻힌다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
-    시작한다는 전제가 깔려 있다(04:23Z + 지연. 보통 3~8h, 2026-12 중순에 최대 17h).
+    봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 24h를 주면 금요일 run
+    누락이 월요일 밤까지 묻힌다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
+    시작한다는 전제가 깔려 있다(rem-monitor 20:30Z 디스패치, 지연은 보통 수 분).
     """
     today = now.astimezone(timezone.utc).date()
-    hours = STALE_THRESHOLD_HOURS + (12 if today.weekday() in MONITOR_OFF_WEEKDAYS else 0)
+    hours = STALE_THRESHOLD_HOURS + (12 if today.weekday() in off_weekdays else 0)
     # 7일을 다 쉬는 설정이어도 감시가 무한 루프로 조용히 죽지 않게 범위를 묶는다.
     for back in range(1, 7):
-        if (today - timedelta(days=back)).weekday() not in MONITOR_OFF_WEEKDAYS:
+        if (today - timedelta(days=back)).weekday() not in off_weekdays:
             break
         hours += 24
     return hours
 
 
-def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
-    """monitor.yml의 schedule 이벤트 중 가장 최근 run 1건.
+def fetch_latest_cron_run(*, repo: str, token: str, workflow: str) -> dict | None:
+    """workflow의 자동(trigger=cron) run 중 가장 최근 1건. 수동 run은 제목으로 걸러 낸다.
 
     status 필터를 걸지 않아 in_progress / 실패 / 취소 run도 포함한다(최신 상태를
     그대로 봐야 conclusion을 판정할 수 있다). 반환: {created_at, status, conclusion}
@@ -93,8 +107,8 @@ def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
     max를 취한다. 근거는 RUNS_WINDOW 주석 참조.
     """
     url = (
-        f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs"
-        f"?event=schedule&per_page={RUNS_WINDOW}"
+        f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs"
+        f"?event=workflow_dispatch&per_page={RUNS_WINDOW}"
     )
     req = urllib.request.Request(
         url,
@@ -106,8 +120,11 @@ def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
         body = json.loads(resp.read())
+    title = cron_run_title(workflow)
     parsed = []
     for r in body.get("workflow_runs", []):
+        if r.get("display_title") != title:
+            continue
         try:
             parsed.append({
                 "created_at": datetime.fromisoformat(
@@ -128,7 +145,7 @@ def fetch_latest_scheduled_run(*, repo: str, token: str) -> dict | None:
     # 정상이면 연속된 일자가 나오고, 부분 결과면 구간이 통째로 빠진 채 내림차순만
     # 지켜진 창이 나온다. 재조회 로그와 같이 보면 빈도까지 집계된다. 지우지 말 것.
     print(
-        f"window({len(parsed)}) "
+        f"{workflow} window({len(parsed)}) "
         f"{[p['created_at'].strftime('%Y-%m-%d %H:%M') for p in parsed]} "
         f"→ latest={latest['created_at'].isoformat()}"
     )
@@ -141,7 +158,7 @@ def evaluate_health(
     now: datetime,
     threshold_hours: float,
 ) -> tuple[str, float | None]:
-    """최신 schedule run 상태 → (verdict, delta_h).
+    """최신 자동 run 상태 → (verdict, delta_h).
 
     verdict:
       "never"  최신 run 자체가 없음 (한 번도 트리거 안 됨)
@@ -166,7 +183,8 @@ def assess_health(
     *,
     repo: str,
     token: str,
-    fetch=fetch_latest_scheduled_run,
+    workflow: str = "monitor.yml",
+    fetch=fetch_latest_cron_run,
     now_fn=None,
     sleep=time.sleep,
 ) -> tuple[dict | None, str, float | None]:
@@ -185,10 +203,10 @@ def assess_health(
     for attempt in range(BAD_VERDICT_RETRIES + 1):
         if attempt:
             sleep(BAD_VERDICT_RETRY_DELAY_S)
-        latest = fetch(repo=repo, token=token)
+        latest = fetch(repo=repo, token=token, workflow=workflow)
         now = now_fn()
         verdict, delta_h = evaluate_health(
-            latest, now=now, threshold_hours=stale_threshold_hours(now))
+            latest, now=now, threshold_hours=stale_threshold_hours(now, WATCHED[workflow]))
         if verdict == "ok":
             if attempt:
                 print(f"재조회 {attempt}회 만에 정상 — 직전 판정은 부분 응답이었다")
@@ -198,36 +216,56 @@ def assess_health(
     return latest, verdict, delta_h
 
 
-def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *, now: datetime, repo: str) -> str:
+# 워크플로별 (무엇, 언제 — KST)
+_WHAT_WHEN = {"monitor.yml": ("수집", "화~토 05:30"), "send.yml": ("알림 발송", "매일 09:00")}
+_DISPATCH_CHECK = "Supabase cron 잡(rem-monitor·rem-send)과 Vault 토큰(github_dispatch_token) 만료 여부"
+
+
+def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *, now: datetime, repo: str,
+                     workflow: str = "monitor.yml") -> str:
     """verdict별 텔레그램 알림 문구."""
+    what, when = _WHAT_WHEN[workflow]
     now_kst = now.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
-    manual = f"▶︎ 수동 실행: gh workflow run monitor.yml --repo {repo}"
+    manual = f"▶︎ 수동 실행: gh workflow run {workflow} --repo {repo}"
 
     if verdict == "never":
         return (
-            "🚨 부동산 데이터 자동 수집이 한 번도 동작하지 않았어요\n\n"
-            "화~토 18:00경 실행되도록 cron이 설정되어 있지만,\n"
-            "실제로 자동 트리거된 기록이 없습니다.\n"
+            f"🚨 부동산 데이터 자동 {what}이 한 번도 동작하지 않았어요\n\n"
+            f"{when} KST에 Supabase pg_cron이 실행하도록 설정되어 있지만,\n"
+            "실제로 자동 실행(trigger=cron)된 기록이 없습니다.\n"
             f"(수동 실행은 별개. 확인 시각: {now_kst})\n\n"
             "▶︎ 점검\n"
-            "  • GitHub Actions에서 monitor.yml 활성 상태인지\n"
+            f"  • {_DISPATCH_CHECK}\n"
+            f"  • GitHub Actions에서 {workflow} 활성 상태인지\n"
             f"  • {manual}"
         )
 
     last_kst = latest["created_at"].astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
     if verdict == "stale":
         delay_str = humanize_delta(delta_h)
+        rest = " — 실행이 없는 일·월 포함" if WATCHED[workflow] else ""
         return (
-            f"🚨 부동산 데이터 수집이 {delay_str}째 트리거되지 않았어요\n\n"
-            "화~토 18:00경 돌아야 할 자동 수집이 멈춘 상태입니다.\n"
-            f"(허용 지연: {humanize_delta(stale_threshold_hours(now))} — 실행이 없는 일·월 포함)\n\n"
+            f"🚨 부동산 데이터 {what}이 {delay_str}째 트리거되지 않았어요\n\n"
+            f"{when} KST에 돌아야 할 자동 {what}이 멈춘 상태입니다.\n"
+            f"(허용 지연: {humanize_delta(stale_threshold_hours(now, WATCHED[workflow]))}{rest})\n\n"
             f"마지막 실행  {last_kst}\n"
             f"현재         {now_kst}\n\n"
+            f"▶︎ 점검: {_DISPATCH_CHECK}\n"
             f"{manual}"
         )
 
     # verdict == "failed": 트리거는 됐으나 success가 아님 (타임아웃 취소·예외 등)
     conclusion = latest.get("conclusion") or "미완료/취소"
+    if workflow == "send.yml":
+        return (
+            f"🚨 부동산 데이터 알림 발송이 실패했어요 (결과: {conclusion})\n\n"
+            "자동 실행은 트리거됐지만 정상 종료하지 못했습니다.\n\n"
+            f"실행 시각  {last_kst}\n"
+            f"확인 시각  {now_kst}\n\n"
+            "▶︎ 점검: GitHub Actions에서 send.yml 최근 run 로그 확인\n"
+            "※ 대기열에 남은 메시지는 다음 발송 때 이어서 나갑니다\n"
+            f"{manual}"
+        )
     return (
         f"🚨 부동산 데이터 수집이 실패했어요 (결과: {conclusion})\n\n"
         "자동 실행은 트리거됐지만 정상 종료하지 못했습니다.\n"
@@ -248,17 +286,18 @@ def main() -> int:
 
     # 판정과 문구가 시각을 따로 읽으면 UTC 자정을 사이에 두고 서로 다른 요일 기준을 쓴다.
     now = datetime.now(timezone.utc)
-    latest, verdict, delta_h = assess_health(repo=repo, token=gh_token, now_fn=lambda: now)
-
-    if verdict == "ok":
-        print(f"OK latest={latest} delta_h={delta_h} threshold={stale_threshold_hours(now)}")
-        return 0
-
-    alert_text = build_alert_text(verdict, latest, delta_h, now=now, repo=repo)
-    send_telegram(token=bot_token, chat_id=chat_id, text=alert_text)
-    print(f"ALERT verdict={verdict} latest={latest} delta_h={delta_h}")
-    return 1
-
+    alerted = False
+    for workflow, off_weekdays in WATCHED.items():
+        latest, verdict, delta_h = assess_health(repo=repo, token=gh_token, workflow=workflow, now_fn=lambda: now)
+        if verdict == "ok":
+            print(f"OK {workflow} latest={latest} delta_h={delta_h} "
+                  f"threshold={stale_threshold_hours(now, off_weekdays)}")
+            continue
+        alert_text = build_alert_text(verdict, latest, delta_h, now=now, repo=repo, workflow=workflow)
+        send_telegram(token=bot_token, chat_id=chat_id, text=alert_text, silent=is_quiet_hours(now))
+        print(f"ALERT {workflow} verdict={verdict} latest={latest} delta_h={delta_h}")
+        alerted = True
+    return 1 if alerted else 0
 
 if __name__ == "__main__":
     sys.exit(main())
