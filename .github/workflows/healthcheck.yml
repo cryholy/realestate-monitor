@@ -4,7 +4,8 @@ on:
   schedule:
     # 감시 대상(monitor·send)은 Supabase pg_cron이 정시에 디스패치하지만, 이 감시는 일부러 GitHub schedule에
     # 남긴다 — pg_cron·Vault 토큰이 멈춰도 이쪽은 돌아야 그 고장을 잡는다. 09:30 UTC(18:30 KST)로 예약돼도
-    # 수 시간 늦게 뜨므로 판정은 시각이 아니라 stale_threshold_hours 창(36h, monitor가 쉬는 UTC 토·일에 연장)이 한다.
+    # 수 시간 늦게 뜨므로 판정은 시각이 아니라 stale_threshold_hours 창(monitor 36h·send 30h, monitor는 쉬는 UTC 토·일과
+    # 이어지는 월요일에 연장)이 한다.
     # 창은 감시가 실제로 뜬 UTC 요일로 정해진다. 실패한 run은 다음 자동 run이 성공할 때까지 매일 다시 알리고,
     # 수동 실행으로는 꺼지지 않는다(trigger=cron run만 본다). 22:00~08:00 KST 경보는 소리 없이 보낸다.
     - cron: "30 9 * * *"

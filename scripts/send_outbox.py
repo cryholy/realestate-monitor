@@ -69,7 +69,7 @@ def send_pending(client, *, send, sleep=time.sleep) -> bool:
 
 
 def today_cutoff(now: datetime) -> datetime:
-    """now가 속한 KST 날짜의 05:00 KST. 09:00 KST는 UTC 자정이라 UTC 날짜로 자르면 하루 어긋난다."""
+    """now가 속한 KST 날짜의 05:00 KST. 15:00~23:59Z(KST 00~09시)에는 UTC 날짜가 하루 전이라 KST 날짜로 자른다."""
     return datetime.combine(now.astimezone(KST).date(), dtime(5), tzinfo=KST)
 
 

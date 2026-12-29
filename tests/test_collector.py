@@ -737,3 +737,14 @@ def test_retry_pass_removes_recovered_entry_ahead_of_remaining_failure():
 
     assert len(rent_calls) == 2
     assert len(failures) == 1 and failures[0].startswith(f"매매 {last_name}")
+
+
+def test_queued_kinds_are_allowed_by_the_outbox_check():
+    # CHECK에 없는 kind는 운영에서만 INSERT가 매번 실패한다 — 매매가 알림은 새 거래로만 평가돼 그 알림은 영영 빠진다.
+    import re
+    from pathlib import Path
+    root = Path(__file__).parent.parent
+    used = set(re.findall(r'kind="(\w+)"', (root / "collector.py").read_text()))
+    (check,) = re.findall(r"check \(kind in \(([^)]*)\)\)", (root / "sql/011_outbox_and_dispatch.sql").read_text())
+
+    assert used and used <= set(re.findall(r"'([^']+)'", check))

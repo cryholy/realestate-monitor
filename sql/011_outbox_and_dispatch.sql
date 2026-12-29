@@ -32,7 +32,8 @@ declare
   v_token text;
 begin
   -- 토큰이 Actions 쓰기 권한이라 임의 워크플로 실행 통로가 되지 않게 묶는다.
-  if p_workflow not in ('monitor.yml', 'send.yml') then
+  -- NULL NOT IN (...)은 NULL이라 IF를 그냥 지나친다.
+  if p_workflow is null or p_workflow not in ('monitor.yml', 'send.yml') then
     raise exception 'workflow not allowed: %', p_workflow;
   end if;
   select decrypted_secret into v_token from vault.decrypted_secrets where name = 'github_dispatch_token';

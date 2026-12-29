@@ -4,7 +4,8 @@ name: realestate_monitor cron
 # 국토부 공개(04시대) 직후에 받을 수 없다. 알림은 outbox에 쌓이고 send.yml이 09:00 KST에 보낸다.
 # 화~토만 도는 이유: 영업일 신고분이 다음날 새벽(KST)에 공개돼 일·월 새벽엔 받을 게 없다
 # (2026-06~11 매매 신규의 1.8%). 주말 신고분은 화요일 실행이 함께 받는다(수집 창 2개월 안에서).
-# 요일·시각을 바꾸면 sql/012와 scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS를 함께 맞춘다(테스트가 대조).
+# 요일·시각을 바꾸면 sql/012, scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS, scripts/send_outbox.py의
+# MONITOR_KST_WEEKDAYS·today_cutoff를 함께 맞춘다(테스트가 대조).
 # healthcheck는 run 제목의 (cron)으로 자동 실행만 골라 감시한다.
 run-name: monitor (${{ inputs.trigger }})
 

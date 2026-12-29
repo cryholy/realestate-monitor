@@ -23,3 +23,12 @@ def cron_weekdays(expr: str) -> set[int]:
         lo, _, hi = part.partition("-")
         days.update(range(int(lo), int(hi or lo) + 1))
     return {(d - 1) % 7 for d in days}
+
+
+def job_workflow(name: str, sql: str | None = None) -> str:
+    """cron.schedule('<name>', …, $$select public.dispatch_workflow('<wf>')$$)의 wf."""
+    sql = CRON_JOBS_SQL.read_text() if sql is None else sql
+    live = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
+    (wf,) = re.findall(
+        rf"cron\.schedule\(\s*'{re.escape(name)}'\s*,\s*'[^']+'\s*,\s*\$\$\s*select public\.dispatch_workflow\('([^']+)'\)", live)
+    return wf

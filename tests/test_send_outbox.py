@@ -1,4 +1,5 @@
 """09:00 대기열 발송 — 순서를 지키고, 실패하면 멈추고, 수집이 빠진 날을 알린다."""
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,10 +91,43 @@ def test_error_record_failure_does_not_hide_the_send_failure(db):
 
 
 def test_today_cutoff_uses_kst_date_at_utc_midnight():
-    # 09:00 KST 발송은 UTC로 자정이다 — UTC 날짜로 자르면 '오늘 05:00'이 내일 새벽이 된다.
-    now = datetime(2026, 12, 30, 0, 0, 30, tzinfo=UTC)
+    now = datetime(2026, 12, 30, 0, 0, 30, tzinfo=UTC)   # 수 09:00 KST
 
     assert send_outbox.today_cutoff(now) == datetime(2026, 12, 29, 20, 0, tzinfo=UTC)
+
+
+def test_today_cutoff_uses_kst_date_when_the_utc_date_lags():
+    # 15:00~23:59Z(KST 00~09시)에는 UTC 날짜가 하루 전이다 — UTC로 자르면 어제 요약을 오늘 것으로 센다.
+    now = datetime(2026, 12, 29, 23, 59, tzinfo=UTC)   # 수 08:59 KST
+
+    assert send_outbox.today_cutoff(now) == datetime(2026, 12, 29, 20, 0, tzinfo=UTC)
+
+
+def test_summary_missing_uses_the_kst_weekday(monkeypatch):
+    # 토 23:00Z = 일 08:00 KST — 일요일엔 수집이 없다. UTC 요일(토)로 보면 매주 오경보가 난다.
+    monkeypatch.setattr(send_outbox, "has_summary_since", lambda client, since: False)
+
+    assert send_outbox.summary_missing(None, datetime(2026, 12, 26, 23, 0, tzinfo=UTC)) is False
+
+
+def test_sends_are_spaced_to_stay_under_the_rate_limit(db):
+    db["pending"] = [_row(1, "a"), _row(2, "b"), _row(3, "c")]
+    send, _, _ = _sender()
+    sleeps = []
+
+    assert send_outbox.send_pending(None, send=send, sleep=sleeps.append) is True
+    assert sleeps == [send_outbox.SEND_GAP_S] * 2
+
+
+def test_scheduled_send_rings(monkeypatch, db):
+    # 밤 무음은 healthcheck 경보만이다(사용자 결정) — 09:00 발송까지 무음이면 알림을 놓친다.
+    db["pending"] = [_row(1, "a")]
+    calls = []
+
+    rc, _ = _main(monkeypatch, ["--check-today"], calls=calls)
+
+    assert rc == 0
+    assert len(calls) == 2 and not any(c.get("silent") for c in calls)
 
 
 def test_summary_missing_only_on_collection_days(monkeypatch):
@@ -114,7 +148,7 @@ def test_summary_missing_only_on_collection_days(monkeypatch):
     assert send_outbox.summary_missing(None, tuesday) is False
 
 
-def _main(monkeypatch, argv, *, missing=True, fail=False):
+def _main(monkeypatch, argv, *, missing=True, fail=False, calls=None):
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
         monkeypatch.setenv(k, "x")
     sent = []
@@ -123,6 +157,8 @@ def _main(monkeypatch, argv, *, missing=True, fail=False):
         if fail:
             raise RuntimeError("403 bot was kicked")
         sent.append(text)
+        if calls is not None:
+            calls.append(kw)
 
     monkeypatch.setattr(send_outbox, "get_client", lambda url, key: object())
     monkeypatch.setattr(send_outbox, "send_telegram", send_telegram)
@@ -177,3 +213,22 @@ def test_send_waits_for_collection_in_the_same_queue():
     for wf in ("monitor.yml", "send.yml"):
         text = (ROOT / ".github/workflows" / wf).read_text()
         assert "group: rem-db" in text and "queue: max" in text, wf
+
+
+def test_scheduled_send_checks_today():
+    # pg_cron 디스패치만 trigger=cron을 넘긴다 — 이 분기가 깨지면 '오늘 수집 결과 없음'이 소리 없이 사라지거나 수동 실행이 오경보한다.
+    text = (ROOT / ".github/workflows/send.yml").read_text()
+
+    assert "TRIGGER: ${{ inputs.trigger }}" in text
+    assert re.search(r'if \[ "\$TRIGGER" = "cron" \]; then\s+ARGS="--check-today"', text)
+    assert "python scripts/send_outbox.py $ARGS" in text
+
+
+def test_collection_job_runs_after_the_summary_cutoff_and_before_send():
+    # 잡을 05:00 KST보다 앞당기면 요약이 컷오프 전에 쌓여 화~토 매일 '수집 결과 없음' 오경보가 난다.
+    def kst_minutes(expr):
+        minute, hour = map(int, expr.split()[:2])
+        return (hour * 60 + minute + 9 * 60) % (24 * 60)
+
+    cutoff = send_outbox.today_cutoff(datetime(2026, 12, 30, 0, 0, tzinfo=UTC)).astimezone(send_outbox.KST)
+    assert cutoff.hour * 60 + cutoff.minute <= kst_minutes(job_schedule("rem-monitor")) < kst_minutes(job_schedule("rem-send"))

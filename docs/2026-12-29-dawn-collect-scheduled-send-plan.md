@@ -304,13 +304,14 @@ collector는 아직 즉시 발송이라 대기열은 비어 있다. healthcheck�
 
 ### Task 8: 전환일 배포(하루에 한꺼번에)
 
-- [ ] **Step 1:** `python3 -m pytest -q` → 전부 PASS. 오늘 GitHub schedule monitor가 아직 대기 중이면(`gh run list --workflow=monitor.yml --limit 3`) 끝난 뒤 진행한다
+- [ ] **Step 1:** `python3 -m pytest -q` → 전부 PASS. 전환은 옛 GitHub schedule run이 없는 일요일 오후~월요일(KST)에 한다 — 지연된 schedule run은 생기기 전에는 목록에 보이지 않아, 다른 날엔 push 뒤 옛 run이 새 코드로 돌 수 있다
 - [ ] **Step 2: 사용자 확인 후** `git push origin main`(Task 5~7)
-- [ ] **Step 3:** `apply_migration(name="cron_jobs_dispatch", query=<sql/012 전문>)` → `select jobname, schedule, username, active from cron.job` → `rem-monitor 30 20 * * 1-5`, `rem-send 0 0 * * *`, username `postgres`, 둘 다 active
-- [ ] **Step 4: 첫 자동 run 심기(전환 직후 never 오경보 방지 겸 전체 경로 시험)** — `select public.dispatch_workflow('monitor.yml')`, 이어서 `select public.dispatch_workflow('send.yml')`
+- [ ] **Step 3:** `apply_migration(name="cron_jobs_dispatch", query=<sql/012 전문>)` → `select jobname, schedule, command, username, active from cron.job` → `rem-monitor 30 20 * * 1-5`·command `dispatch_workflow('monitor.yml')`, `rem-send 0 0 * * *`·command `dispatch_workflow('send.yml')`, username `postgres`, 둘 다 active
+- [ ] **Step 4: 첫 자동 run 심기(전환 직후 never 오경보 방지 겸 전체 경로 시험)** — `select public.dispatch_workflow('monitor.yml')` → `gh run list --workflow=monitor.yml --limit 1`에 새 `monitor (cron)` run이 생긴 것을 확인한 뒤 `select public.dispatch_workflow('send.yml')`(연달아 보내면 send run이 먼저 생겨 빈 대기열만 보내고, 화~토면 가짜 누락 경고가 나간다)
   - `gh run list` → `monitor (cron)` success, 그 뒤 `send (cron)` success(같은 그룹이라 순서대로)
   - `select kind, sent_at is not null as sent from outbox order by id` → summary 포함 전부 sent
   - 텔레그램에 오늘 요약이 도착했는지 사용자에게 확인한다
 - [ ] **Step 5:** `gh workflow run healthcheck.yml -R cryholy/realestate-monitor` → 성공(로그 `OK` 2줄)
 - [ ] **Step 6: 다음 날 확인** — 05:30 직후: `select status, start_time from cron.job_run_details order by start_time desc limit 2`, `net._http_response` 204, `monitor (cron)` run. 09:00 직후: `send (cron)` success, 텔레그램 도착 시각
-- [ ] **Step 7:** 메모리를 갱신한다. `rem-dawn-collect-scheduled-send.md`(배포 완료·전환일·만료일), `rem-molit-publication-cycle.md`("저녁 실행" 서술 → 05:30 수집), `MEMORY.md` 인덱스 줄
+- [ ] **Step 7:** git 밖 문서를 새 구조로 바꾼다 — `.superpowers/sdd/2026-12-29-dawn-collect-scheduled-send-plan/cutover/rem-run.md`를 `~/personal-labs/.claude/commands/rem-run.md`로, `cutover/CLAUDE.md.rem-run-line.txt`의 줄로 `~/personal-labs/.claude/CLAUDE.md`의 `/rem-run` 줄을 바꾼다(전환 전에 바꾸면 /rem-run의 send 단계가 실패하고 다른 세션이 없는 pg_cron을 점검한다)
+- [ ] **Step 8:** 메모리를 갱신한다. `rem-dawn-collect-scheduled-send.md`(배포 완료·전환일·만료일), `rem-molit-publication-cycle.md`("저녁 실행" 서술 → 05:30 수집), `MEMORY.md` 인덱스 줄

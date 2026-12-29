@@ -251,6 +251,15 @@ ORDER BY als.sent_at DESC
 LIMIT 50;
 ```
 
+> 대기열 전환(새벽 수집·09:00 발송) 뒤 `alerts_sent.sent_at`은 **대기열 저장 시각**이다 — collector가 `outbox`에 넣고 바로 기록한다. 실제 텔레그램 발송 시각은 `outbox.sent_at`이고, 아직 못 나간 메시지는 아래로 본다(`last_error`는 나중에 보내져도 지워지지 않는다).
+
+```sql
+SELECT id, kind, created_at, last_error
+FROM outbox
+WHERE sent_at IS NULL
+ORDER BY created_at, id;
+```
+
 ---
 
 ## 차트 7. 갱신 인상률 분포 (선택)

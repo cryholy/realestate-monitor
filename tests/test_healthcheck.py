@@ -1,13 +1,14 @@
-"""healthcheck 판정 로직 — GitHub Actions 스케줄 지연(수 시간)에 강건해야 한다.
+"""healthcheck 판정 로직 — 감시 자신이 GitHub schedule이라 수 시간 늦게 떠도 강건해야 한다.
 
 핵심: '최신 success가 30분 이내인가'라는 단일·과민 검사 대신
-  ① 최신 스케줄 run이 staleness 임계값 내 존재하는가 (트리거 누락 감지)
+  ① 최신 자동(trigger=cron) run이 staleness 임계값 내 존재하는가 (디스패치 누락 감지)
   ② 그 run이 끝났다면 conclusion == success 인가 (취소/실패 즉시 감지)
-로 분리한다. ②는 스케줄 지연과 무관하게 정확하므로 오탐의 주범인 ①의 임계값을
+로 분리한다. ②는 감시 지연과 무관하게 정확하므로 오탐의 주범인 ①의 임계값을
 넉넉히(>1일) 둬도 실제 실패를 당일에 잡는다.
 """
 import json
 import re
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -153,7 +154,7 @@ def test_fetch_survives_a_malformed_run_in_the_window(monkeypatch):
 
     파싱에서 예외가 나면 main()이 send_telegram에 도달하지 못해 알림이 한 건도
     나가지 않는다 — 감시 장치가 조용히 죽는, 가장 나쁜 방향의 실패다.
-    창을 1건에서 10건으로 넓히면서 이 노출면도 10배가 됐다.
+    창을 1건에서 30건으로 넓히면서 이 노출면도 30배가 됐다.
     """
     payload = {
         "workflow_runs": [
@@ -266,7 +267,7 @@ def _at(y, m, d, hour=12, minute=0):
 
 
 def test_stale_threshold_by_weekday():
-    # 쉬는 날(UTC 토·일 = KST 일·월 새벽 무수집)에는 기다릴 run이 없어 12h씩만 더 봐준다(24h면 금요일 run 누락이 월요일 밤까지 묻힌다).
+    # 쉬는 날(UTC 토·일 = KST 일·월 새벽 무수집)에는 기다릴 run이 없어 12h씩만 더 봐준다(감시가 11시간 넘게 늦은 주말에 금요일 누락을 월요일 전에 잡는다).
     # 월요일은 그날 20:30Z run이 뜨기 전까지 금요일 run이 최신이라 이틀을 통째로 더한다. 화~금은 종전 36h.
     expected = {
         _at(2026, 12, 27): 72,   # 일
@@ -281,8 +282,26 @@ def test_stale_threshold_by_weekday():
 
 
 def test_send_threshold_has_no_rest_days():
-    # send는 매일 돈다 — 쉬는 날 보정이 붙으면 pg_cron·토큰 고장 감지가 사흘까지 늦어진다.
-    assert {healthcheck.stale_threshold_hours(_at(2026, 12, d), frozenset()) for d in range(25, 32)} == {36}
+    # send는 매일 00:00Z 정시라 정상이면 최신 run이 24h를 넘지 않는다 — 쉬는 날 보정이나 36h면 하루치 누락을 놓친다.
+    assert {healthcheck.stale_threshold_hours(_at(2026, 12, d), *healthcheck.WATCHED["send.yml"])
+            for d in range(25, 32)} == {30}
+
+
+def _assess_send(latest_at, now):
+    run = {"created_at": latest_at, "status": "completed", "conclusion": "success"}
+    _, verdict, _ = healthcheck.assess_health(
+        repo="o/r", token="t", workflow="send.yml", fetch=lambda **_: run,
+        now_fn=lambda: now, sleep=lambda _s: None,
+    )
+    return verdict
+
+
+def test_send_catches_one_missed_day_when_healthcheck_runs_early():
+    # 감시가 지연 1.5h(11:00Z)로 일찍 뜬 날: 화 00:00Z 발송이 빠져 월 run이 34.5h 묵었다 — 36h면 그날 놓치고 다음 날 성공하면 영영 모른다.
+    assert _assess_send(_at(2026, 12, 28, 0, 0), _at(2026, 12, 29, 11, 0)) == "stale"
+    # 정상: 자정 직전에도, 자정 직후 다음 run이 아직 안 떴어도 오탐하지 않는다.
+    assert _assess_send(_at(2026, 12, 29, 0, 0), _at(2026, 12, 29, 23, 59)) == "ok"
+    assert _assess_send(_at(2026, 12, 29, 0, 0), _at(2026, 12, 30, 0, 20)) == "ok"
 
 
 def test_friday_run_is_not_stale_on_monday_before_monitor_starts():
@@ -405,6 +424,7 @@ def test_alert_reports_the_threshold_the_verdict_used_across_utc_midnight(monkey
     assert healthcheck.main() == 1
     assert len(sent) == 1
     assert "허용 지연: 84시간" in sent[0]["text"]
+    assert sent[0]["silent"] is False   # 화 08:59 KST — 밤 무음 구간 밖
 
 
 def test_quiet_hours_are_2200_to_0800_kst():
@@ -434,7 +454,7 @@ def test_rest_days_match_the_cron_jobs():
     # 한쪽만 바꾸면 조용히 어긋난다 — 잡을 넓히면 감시가 무뎌지고, 쉬는 날만 줄이면 매주 오탐이 난다.
     assert set(range(7)) - cron_weekdays(job_schedule("rem-monitor")) == healthcheck.MONITOR_OFF_WEEKDAYS
     assert cron_weekdays(job_schedule("rem-send")) == set(range(7))
-    assert healthcheck.WATCHED["send.yml"] == frozenset()
+    assert healthcheck.WATCHED["send.yml"][0] == frozenset()
 
 
 def test_run_names_mark_cron_runs():
@@ -443,3 +463,49 @@ def test_run_names_mark_cron_runs():
         text = (Path(__file__).parent.parent / ".github/workflows" / wf).read_text()
         (run_name,) = re.findall(r"^run-name:\s*(.+)$", text, re.M)
         assert run_name.replace("${{ inputs.trigger }}", "cron") == healthcheck.cron_run_title(wf), wf
+
+
+def test_manual_runs_default_to_manual_trigger():
+    # 수동 명령(/rem-run·경보 안내·README)은 -f trigger 없이 기본값에 기댄다 — 기본이 cron이면 수동 run이 자동으로 세어져 pg_cron 고장이 가려진다.
+    import yaml
+    for wf in healthcheck.WATCHED:
+        doc = yaml.safe_load((Path(__file__).parent.parent / ".github/workflows" / wf).read_text())
+        on = doc.get("on", doc.get(True))   # PyYAML은 키 on을 True로 읽는다
+        assert on["workflow_dispatch"]["inputs"]["trigger"]["default"] == "manual", wf
+
+
+def test_monitor_alert_says_to_send_after_a_manual_collect():
+    # 수집은 대기열에 쌓기만 한다 — 경보 안내대로 monitor만 돌리면 결과가 다음 09:00까지 묶인다.
+    for verdict, latest in (("never", None), ("stale", _run(40)), ("failed", _run(1, conclusion="failure"))):
+        text = healthcheck.build_alert_text(verdict, latest, 40, now=NOW, repo="o/r", workflow="monitor.yml")
+        assert "gh workflow run send.yml" in text, verdict
+
+
+def test_failed_send_alert_points_at_last_error():
+    # 영구 실패 한 통은 매일 같은 자리에서 대기열을 막는다 — '다음 발송 때 이어서'만 믿으면 계속 기다리게 된다.
+    text = healthcheck.build_alert_text("failed", _run(1, conclusion="failure"), 1, now=NOW, repo="o/r",
+                                        workflow="send.yml")
+    assert "last_error" in text
+
+
+def test_dispatch_check_points_at_the_http_response_log():
+    # 디스패치는 비동기라 cron 잡 기록은 성공으로 남고, 401·404는 net._http_response에 6시간만 남는다.
+    for verdict, latest in (("never", None), ("stale", _run(40))):
+        text = healthcheck.build_alert_text(verdict, latest, 40, now=NOW, repo="o/r", workflow="send.yml")
+        assert "net._http_response" in text, verdict
+
+
+def test_one_workflow_error_does_not_skip_the_other(monkeypatch):
+    # monitor 조회의 일시 502 하나가 send 점검과 경보까지 건너뛰게 하면 안 된다.
+    _freeze(monkeypatch, datetime(2026, 12, 30, 3, 0, tzinfo=UTC))   # 수 12:00 KST
+    sent = _main_env(monkeypatch)
+
+    def _fake_urlopen(req, timeout=None):
+        if "/workflows/monitor.yml/" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", None, None)
+        return _FakeResponse({"workflow_runs": []})
+
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", _fake_urlopen)
+
+    assert healthcheck.main() == 1
+    assert len(sent) == 1 and "알림 발송" in sent[0]["text"]

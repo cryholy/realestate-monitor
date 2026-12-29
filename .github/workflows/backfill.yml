@@ -22,7 +22,7 @@ permissions:
 
 concurrency:
   group: rem-db
-  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — schedule이 취소되면 healthcheck가 경보한다.
+  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — 자동 run이 취소되면 healthcheck가 경보한다.
   queue: max
 
 jobs:

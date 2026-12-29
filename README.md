@@ -20,7 +20,7 @@
 |---|---|---|
 | 공공데이터포털 | 국토부 매매·전월세 API 활용신청 | service key 발급 |
 | Telegram | BotFather에서 봇 생성 → token + chat_id | |
-| GitHub | private repo `realestate-monitor` 생성 + 2FA | PAT 발급(`repo`, `workflow` scope) |
+| GitHub | private repo `realestate-monitor` 생성 + 2FA | 로컬 `gh`용 PAT(`repo`, `workflow` scope). pg_cron 디스패치용 토큰은 따로 fine-grained로(3단계) |
 | Supabase | 새 프로젝트 + DB 비밀번호 + Service Role Key | |
 
 ### 2. 로컬 .env 작성
@@ -42,6 +42,9 @@ Studio → SQL Editor에서 **반드시 아래 순서대로** 실행 (006은 004
 - `sql/008_watch_reference.sql` — 관심단지 급매 알림·일일 요약용 기준 통계 RPC `watch_reference` (없으면 모든 관심단지 거래가 `기준 조회 실패`로 나오고 급매 알림이 울리지 않음)
 - `sql/009_district_bundang.sql` — `districts`에 분당구(41135) 추가 (`collector.py`의 `DISTRICT_LAWD_CDS`와 짝)
 - `sql/010_alert_rules_size_label_check.sql` — `alert_rules.size_label`을 `59`·`mid`·`84`·`other`·`any`로 제한하고, `any` 룰의 `min_jeonse_ratio`를 비운 뒤 금지 (켜진 것처럼 보이지만 평가되지 않는 룰 방지)
+- `sql/011_outbox_and_dispatch.sql` — pg_cron·pg_net 확장, 알림 대기열 `outbox`, 디스패치 함수 `dispatch_workflow` (없으면 collector의 요약 저장이 매번 실패해 run이 1로 끝난다)
+- Vault 등록 — Supabase 대시보드 Vault 화면에서 `github_dispatch_token`(fine-grained PAT: 이 repo만, Actions 읽기·쓰기). SQL Editor에 붙여 넣으면 쿼리 기록에 남는다
+- `sql/012_cron_jobs.sql` — pg_cron 잡 `rem-monitor`(화~토 05:30 KST)·`rem-send`(매일 09:00 KST). 없으면 자동 실행이 전혀 일어나지 않는다
 
 또는 Supabase MCP 자동 적용.
 
@@ -125,8 +128,9 @@ python3.11 collector.py --dry-run
 # 단지 추가
 # Supabase Studio → alert_rules 테이블에 row INSERT
 
-# 워크플로 manual trigger
+# 수동 수집 → 발송(수집은 대기열에 쌓기만 한다). send는 monitor run이 목록에 생긴 뒤에 — 먼저 생기면 빈 대기열만 보낸다
 gh workflow run monitor.yml
+gh workflow run send.yml
 ```
 
 ## 테스트

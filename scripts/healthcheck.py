@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,13 +35,18 @@ KST = timezone(timedelta(hours=9))
 # 하나도 없으면 트리거 누락으로 본다. 실제 run 실패는 conclusion 검사가 당일에 잡으므로
 # 이 값은 오탐 방지를 위해 넉넉히 둔다. 쉬는 날이 낀 날의 기준은 stale_threshold_hours 참조.
 STALE_THRESHOLD_HOURS = 36
+# send는 매일 00:00Z 정시라 정상이면 최신 run이 24h를 넘지 않는다. 36h면 감시가 일찍 뜬 날(지연 2.5h 이하) 하루치 누락을 놓친다.
+SEND_STALE_THRESHOLD_HOURS = 30
 
 # monitor 자동 run이 없는 요일(UTC, date.weekday() 기준 월=0) — 토·일. rem-monitor 잡이 UTC 월~금 20:30
 # (= KST 화~토 05:30)에 돌아 KST 일·월 새벽엔 받을 신고분이 없다. 잡과 어긋나면 test_rest_days_match_the_cron_jobs가 잡는다.
 MONITOR_OFF_WEEKDAYS = frozenset({5, 6})
 
-# 감시 대상과 쉬는 요일. send는 매일 09:00 KST에 돈다.
-WATCHED = {"monitor.yml": MONITOR_OFF_WEEKDAYS, "send.yml": frozenset()}
+# 감시 대상별 (쉬는 요일, 기본 허용 나이). send는 매일 09:00 KST에 돈다.
+WATCHED = {
+    "monitor.yml": (MONITOR_OFF_WEEKDAYS, STALE_THRESHOLD_HOURS),
+    "send.yml": (frozenset(), SEND_STALE_THRESHOLD_HOURS),
+}
 
 # run을 한 건만 받으면 그 한 건이 정말 최신인지 검증할 방법이 없다. 창을 두고 max를
 # 취하면 정렬이 깨진 응답에 면역이고, 무엇보다 받은 창 전체를 로그로 남길 수 있다.
@@ -78,16 +84,17 @@ def is_quiet_hours(now: datetime) -> bool:
     return hour >= 22 or hour < 8
 
 
-def stale_threshold_hours(now: datetime, off_weekdays: frozenset[int] = MONITOR_OFF_WEEKDAYS) -> int:
-    """now 시점에 허용하는 최신 run의 나이(시간). monitor는 토 48 · 일 72 · 월 84 · 화~금 36, 매일 도는 send는 36.
+def stale_threshold_hours(now: datetime, off_weekdays: frozenset[int] = MONITOR_OFF_WEEKDAYS,
+                          base: int = STALE_THRESHOLD_HOURS) -> int:
+    """now 시점에 허용하는 최신 run의 나이(시간). monitor는 토 48 · 일 72 · 월 84 · 화~금 36, 매일 도는 send는 30.
 
     쉬는 날에는 run이 생기지 않으므로 오늘(UTC) 직전에 이어진 쉬는 날 하루마다 24h를 더
-    봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 24h를 주면 금요일 run
-    누락이 월요일 밤까지 묻힌다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
+    봐준다. 오늘이 쉬는 날이면 기다릴 run이 없어 12h만 더한다 — 감시가 11시간 넘게 늦게 뜬
+    주말에 금요일 run 누락을 월요일 전에 잡는다. 요일 경계가 UTC 자정이라 예정 요일의 run이 그 UTC 날 안에
     시작한다는 전제가 깔려 있다(rem-monitor 20:30Z 디스패치, 지연은 보통 수 분).
     """
     today = now.astimezone(timezone.utc).date()
-    hours = STALE_THRESHOLD_HOURS + (12 if today.weekday() in off_weekdays else 0)
+    hours = base + (12 if today.weekday() in off_weekdays else 0)
     # 7일을 다 쉬는 설정이어도 감시가 무한 루프로 조용히 죽지 않게 범위를 묶는다.
     for back in range(1, 7):
         if (today - timedelta(days=back)).weekday() not in off_weekdays:
@@ -135,8 +142,8 @@ def fetch_latest_cron_run(*, repo: str, token: str, workflow: str) -> dict | Non
         except Exception as e:
             # 손상된 한 건을 격리한다(collector._fetch_batch와 같은 방침). 여기서
             # 예외로 죽으면 main()이 send_telegram에 도달하지 못해 알림이 한 건도
-            # 나가지 않는다 — 감시 장치가 조용히 죽는 최악의 실패다. 창을 10건으로
-            # 넓히면서 이 노출면도 10배가 됐으므로 격리가 필수다.
+            # 나가지 않는다 — 감시 장치가 조용히 죽는 최악의 실패다. 창을 30건으로
+            # 넓히면서 이 노출면도 30배가 됐으므로 격리가 필수다.
             print(f"run 파싱 실패, 건너뜀: {e!r}")
     if not parsed:
         return None
@@ -206,7 +213,7 @@ def assess_health(
         latest = fetch(repo=repo, token=token, workflow=workflow)
         now = now_fn()
         verdict, delta_h = evaluate_health(
-            latest, now=now, threshold_hours=stale_threshold_hours(now, WATCHED[workflow]))
+            latest, now=now, threshold_hours=stale_threshold_hours(now, *WATCHED[workflow]))
         if verdict == "ok":
             if attempt:
                 print(f"재조회 {attempt}회 만에 정상 — 직전 판정은 부분 응답이었다")
@@ -218,7 +225,8 @@ def assess_health(
 
 # 워크플로별 (무엇, 언제 — KST)
 _WHAT_WHEN = {"monitor.yml": ("수집", "화~토 05:30"), "send.yml": ("알림 발송", "매일 09:00")}
-_DISPATCH_CHECK = "Supabase cron 잡(rem-monitor·rem-send)과 Vault 토큰(github_dispatch_token) 만료 여부"
+_DISPATCH_CHECK = ("Supabase cron 잡(rem-monitor·rem-send)과 Vault 토큰(github_dispatch_token) 만료 여부 — "
+                   "디스패치 응답은 net._http_response에 6시간만 남으니 dispatch_workflow를 직접 불러 status_code 확인")
 
 
 def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *, now: datetime, repo: str,
@@ -227,6 +235,9 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
     what, when = _WHAT_WHEN[workflow]
     now_kst = now.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
     manual = f"▶︎ 수동 실행: gh workflow run {workflow} --repo {repo}"
+    if workflow == "monitor.yml":
+        # 수집은 대기열에 쌓기만 한다 — send까지 돌려야 결과가 다음 09:00이 아니라 지금 온다.
+        manual += f"\n   끝나면 gh workflow run send.yml --repo {repo}"
 
     if verdict == "never":
         return (
@@ -243,11 +254,11 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
     last_kst = latest["created_at"].astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
     if verdict == "stale":
         delay_str = humanize_delta(delta_h)
-        rest = " — 실행이 없는 일·월 포함" if WATCHED[workflow] else ""
+        rest = " — 실행이 없는 일·월 포함" if WATCHED[workflow][0] else ""
         return (
             f"🚨 부동산 데이터 {what}이 {delay_str}째 트리거되지 않았어요\n\n"
             f"{when} KST에 돌아야 할 자동 {what}이 멈춘 상태입니다.\n"
-            f"(허용 지연: {humanize_delta(stale_threshold_hours(now, WATCHED[workflow]))}{rest})\n\n"
+            f"(허용 지연: {humanize_delta(stale_threshold_hours(now, *WATCHED[workflow]))}{rest})\n\n"
             f"마지막 실행  {last_kst}\n"
             f"현재         {now_kst}\n\n"
             f"▶︎ 점검: {_DISPATCH_CHECK}\n"
@@ -263,7 +274,8 @@ def build_alert_text(verdict: str, latest: dict | None, delta_h: float | None, *
             f"실행 시각  {last_kst}\n"
             f"확인 시각  {now_kst}\n\n"
             "▶︎ 점검: GitHub Actions에서 send.yml 최근 run 로그 확인\n"
-            "※ 대기열에 남은 메시지는 다음 발송 때 이어서 나갑니다\n"
+            "※ 대기열에 남은 메시지는 다음 발송 때 이어서 나갑니다. 매일 같은 메시지에서 막히면\n"
+            "   outbox에서 sent_at이 빈 가장 오래된 행의 last_error 확인\n"
             f"{manual}"
         )
     return (
@@ -287,15 +299,20 @@ def main() -> int:
     # 판정과 문구가 시각을 따로 읽으면 UTC 자정을 사이에 두고 서로 다른 요일 기준을 쓴다.
     now = datetime.now(timezone.utc)
     alerted = False
-    for workflow, off_weekdays in WATCHED.items():
-        latest, verdict, delta_h = assess_health(repo=repo, token=gh_token, workflow=workflow, now_fn=lambda: now)
-        if verdict == "ok":
-            print(f"OK {workflow} latest={latest} delta_h={delta_h} "
-                  f"threshold={stale_threshold_hours(now, off_weekdays)}")
-            continue
-        alert_text = build_alert_text(verdict, latest, delta_h, now=now, repo=repo, workflow=workflow)
-        send_telegram(token=bot_token, chat_id=chat_id, text=alert_text, silent=is_quiet_hours(now))
-        print(f"ALERT {workflow} verdict={verdict} latest={latest} delta_h={delta_h}")
+    for workflow, rule in WATCHED.items():
+        # 한쪽 조회의 일시 오류(GitHub 5xx)가 다른 쪽 점검·경보까지 건너뛰게 하면 안 된다. run은 실패로 남는다.
+        try:
+            latest, verdict, delta_h = assess_health(repo=repo, token=gh_token, workflow=workflow, now_fn=lambda: now)
+            if verdict == "ok":
+                print(f"OK {workflow} latest={latest} delta_h={delta_h} "
+                      f"threshold={stale_threshold_hours(now, *rule)}")
+                continue
+            alert_text = build_alert_text(verdict, latest, delta_h, now=now, repo=repo, workflow=workflow)
+            send_telegram(token=bot_token, chat_id=chat_id, text=alert_text, silent=is_quiet_hours(now))
+            print(f"ALERT {workflow} verdict={verdict} latest={latest} delta_h={delta_h}")
+        except Exception:
+            traceback.print_exc()
+            print(f"ERROR {workflow} — 점검하지 못했다")
         alerted = True
     return 1 if alerted else 0
 
