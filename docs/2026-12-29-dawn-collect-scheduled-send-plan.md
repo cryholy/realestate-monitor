@@ -312,6 +312,6 @@ collector는 아직 즉시 발송이라 대기열은 비어 있다. healthcheck�
   - `select kind, sent_at is not null as sent from outbox order by id` → summary 포함 전부 sent
   - 텔레그램에 오늘 요약이 도착했는지 사용자에게 확인한다
 - [ ] **Step 5:** `gh workflow run healthcheck.yml -R cryholy/realestate-monitor` → 성공(로그 `OK` 2줄)
-- [ ] **Step 6: 다음 날 확인** — 05:30 직후: `select status, start_time from cron.job_run_details order by start_time desc limit 2`, `net._http_response` 204, `monitor (cron)` run. 09:00 직후: `send (cron)` success, 텔레그램 도착 시각
-- [ ] **Step 7:** git 밖 문서를 새 구조로 바꾼다 — `.superpowers/sdd/2026-12-29-dawn-collect-scheduled-send-plan/cutover/rem-run.md`를 `~/personal-labs/.claude/commands/rem-run.md`로, `cutover/CLAUDE.md.rem-run-line.txt`의 줄로 `~/personal-labs/.claude/CLAUDE.md`의 `/rem-run` 줄을 바꾼다(전환 전에 바꾸면 /rem-run의 send 단계가 실패하고 다른 세션이 없는 pg_cron을 점검한다)
+- [ ] **Step 6:** push·Step 4 직후 git 밖 문서를 새 구조로 바꾼다(옛 /rem-run은 monitor만 돌려 결과가 다음 09:00까지 묶인다) — `.superpowers/sdd/2026-12-29-dawn-collect-scheduled-send-plan/cutover/rem-run.md`를 `~/personal-labs/.claude/commands/rem-run.md`로, `cutover/CLAUDE.md.rem-run-line.txt`의 줄로 `~/personal-labs/.claude/CLAUDE.md`의 `/rem-run` 줄을 바꾼다(전환 전에 바꾸면 /rem-run의 send 단계가 실패하고 다른 세션이 없는 pg_cron을 점검한다)
+- [ ] **Step 7: 다음 수집일 확인** — 다음 화~토 05:30 직후(일·월 새벽엔 잡이 돌지 않는다): `select status, start_time from cron.job_run_details order by start_time desc limit 2`, `net._http_response` 204, `monitor (cron)` run. 다음 09:00 직후: `send (cron)` success, 텔레그램 도착 시각
 - [ ] **Step 8:** 메모리를 갱신한다. `rem-dawn-collect-scheduled-send.md`(배포 완료·전환일·만료일), `rem-molit-publication-cycle.md`("저녁 실행" 서술 → 05:30 수집), `MEMORY.md` 인덱스 줄

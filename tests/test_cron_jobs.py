@@ -29,5 +29,6 @@ def test_dispatch_marks_runs_as_cron_and_allows_only_watched_workflows():
     sql = DISPATCH_SQL.read_text()
 
     assert "jsonb_build_object('trigger', 'cron')" in sql
+    assert "p_workflow is null or" in sql   # NULL NOT IN (...)은 NULL이라 가드 없이는 허용 목록을 지나친다
     (allowed,) = re.findall(r"p_workflow not in \(([^)]*)\)", sql)
     assert set(re.findall(r"'([^']+)'", allowed)) == set(healthcheck.WATCHED)

@@ -10,6 +10,8 @@ from tests._cron import cron_weekdays, job_schedule
 
 UTC = timezone.utc
 ROOT = Path(__file__).parent.parent
+# db 픽스처가 0으로 바꾸기 전 실제 간격.
+GAP_S = send_outbox.SEND_GAP_S
 
 
 def _row(id, body):
@@ -110,13 +112,14 @@ def test_summary_missing_uses_the_kst_weekday(monkeypatch):
     assert send_outbox.summary_missing(None, datetime(2026, 12, 26, 23, 0, tzinfo=UTC)) is False
 
 
-def test_sends_are_spaced_to_stay_under_the_rate_limit(db):
+def test_sends_are_spaced_to_stay_under_the_rate_limit(monkeypatch, db):
+    monkeypatch.setattr(send_outbox, "SEND_GAP_S", GAP_S)
     db["pending"] = [_row(1, "a"), _row(2, "b"), _row(3, "c")]
     send, _, _ = _sender()
     sleeps = []
 
     assert send_outbox.send_pending(None, send=send, sleep=sleeps.append) is True
-    assert sleeps == [send_outbox.SEND_GAP_S] * 2
+    assert GAP_S >= 1 and sleeps == [GAP_S] * 2
 
 
 def test_scheduled_send_rings(monkeypatch, db):

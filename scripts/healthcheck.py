@@ -225,7 +225,8 @@ def assess_health(
 
 # 워크플로별 (무엇, 언제 — KST)
 _WHAT_WHEN = {"monitor.yml": ("수집", "화~토 05:30"), "send.yml": ("알림 발송", "매일 09:00")}
-_DISPATCH_CHECK = ("Supabase cron 잡(rem-monitor·rem-send)과 Vault 토큰(github_dispatch_token) 만료 여부 — "
+# dispatch_workflow를 직접 부르면 그 run도 (cron) 제목이라 자동 run으로 세어진다 — 잡이 꺼진 고장을 가리지 않게 잡부터 본다.
+_DISPATCH_CHECK = ("Supabase cron 잡(rem-monitor·rem-send) active 여부, 그다음 Vault 토큰(github_dispatch_token) 만료 — "
                    "디스패치 응답은 net._http_response에 6시간만 남으니 dispatch_workflow를 직접 불러 status_code 확인")
 
 

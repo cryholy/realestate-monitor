@@ -467,11 +467,10 @@ def test_run_names_mark_cron_runs():
 
 def test_manual_runs_default_to_manual_trigger():
     # 수동 명령(/rem-run·경보 안내·README)은 -f trigger 없이 기본값에 기댄다 — 기본이 cron이면 수동 run이 자동으로 세어져 pg_cron 고장이 가려진다.
-    import yaml
     for wf in healthcheck.WATCHED:
-        doc = yaml.safe_load((Path(__file__).parent.parent / ".github/workflows" / wf).read_text())
-        on = doc.get("on", doc.get(True))   # PyYAML은 키 on을 True로 읽는다
-        assert on["workflow_dispatch"]["inputs"]["trigger"]["default"] == "manual", wf
+        text = (Path(__file__).parent.parent / ".github/workflows" / wf).read_text()
+        (default,) = re.findall(r"^\s+trigger:\n(?:\s+(?!default:).*\n)*?\s+default:\s*(\S+)", text, re.M)
+        assert default == "manual", wf
 
 
 def test_monitor_alert_says_to_send_after_a_manual_collect():
@@ -509,3 +508,27 @@ def test_one_workflow_error_does_not_skip_the_other(monkeypatch):
 
     assert healthcheck.main() == 1
     assert len(sent) == 1 and "알림 발송" in sent[0]["text"]
+
+
+def test_send_stale_alert_states_the_send_allowance():
+    # 판정은 30h로 하고 문구가 monitor 기준(36·48·72·84h)을 적으면 언제 다시 봐야 할지 틀리게 안내한다.
+    now = _at(2026, 12, 26, 12, 0)   # 토 — monitor라면 48h
+    text = healthcheck.build_alert_text("stale", {"created_at": _at(2026, 12, 25, 0, 0)}, 36, now=now, repo="o/r",
+                                        workflow="send.yml")
+    assert "허용 지연: 30시간)" in text
+
+
+def test_main_fails_when_every_check_errors_without_an_alert(monkeypatch):
+    # 예외를 삼키고 0을 돌려주면 두 조회가 모두 일시 오류인 날 감시 run이 초록으로 조용히 지나간다.
+    _freeze(monkeypatch, datetime(2026, 12, 30, 3, 0, tzinfo=UTC))
+    sent = _main_env(monkeypatch)
+
+    def _fake_urlopen(req, timeout=None):
+        if "/workflows/monitor.yml/" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", None, None)
+        return _FakeResponse(_runs("send.yml", "2026-12-30T00:00:30Z"))
+
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", _fake_urlopen)
+
+    assert healthcheck.main() == 1
+    assert sent == []

@@ -44,7 +44,6 @@ Studio → SQL Editor에서 **반드시 아래 순서대로** 실행 (006은 004
 - `sql/010_alert_rules_size_label_check.sql` — `alert_rules.size_label`을 `59`·`mid`·`84`·`other`·`any`로 제한하고, `any` 룰의 `min_jeonse_ratio`를 비운 뒤 금지 (켜진 것처럼 보이지만 평가되지 않는 룰 방지)
 - `sql/011_outbox_and_dispatch.sql` — pg_cron·pg_net 확장, 알림 대기열 `outbox`, 디스패치 함수 `dispatch_workflow` (없으면 collector의 요약 저장이 매번 실패해 run이 1로 끝난다)
 - Vault 등록 — Supabase 대시보드 Vault 화면에서 `github_dispatch_token`(fine-grained PAT: 이 repo만, Actions 읽기·쓰기). SQL Editor에 붙여 넣으면 쿼리 기록에 남는다
-- `sql/012_cron_jobs.sql` — pg_cron 잡 `rem-monitor`(화~토 05:30 KST)·`rem-send`(매일 09:00 KST). 없으면 자동 실행이 전혀 일어나지 않는다
 
 또는 Supabase MCP 자동 적용.
 
@@ -111,7 +110,7 @@ gh workflow run monitor.yml -f dry_run=true
 gh run watch
 ```
 
-로그·DB 검증 후 `dry_run=false`로 정식 가동. 실제 실행은 수집 뒤 `gh workflow run send.yml`로 대기열을 바로 보낸다(안 하면 다음 09:00에 나간다).
+로그·DB 검증 후 `dry_run=false`로 정식 가동. 자동 실행은 마지막에 `sql/012_cron_jobs.sql`(pg_cron 잡 `rem-monitor` 화~토 05:30 KST·`rem-send` 매일 09:00 KST)을 적용해 켠다 — 시드(7)·시크릿(8)·검증 전에 켜면 첫 실행이 실패하거나 알림이 몰려 나간다. 실제 실행은 수집 뒤 `gh workflow run send.yml`로 대기열을 바로 보낸다(안 하면 다음 09:00에 나간다).
 
 ### 10. Metabase 가동
 
