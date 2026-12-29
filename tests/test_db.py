@@ -2,7 +2,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from lib.db import upsert_records, load_alert_rules, dedup_check, mark_alert_sent, query_watch_reference
+from datetime import datetime, timezone
+
+from lib.db import (upsert_records, load_alert_rules, dedup_check, mark_alert_sent, query_watch_reference,
+                    enqueue_message, fetch_pending_messages, mark_message_sent, record_send_error,
+                    has_summary_since)
 
 
 @pytest.fixture
@@ -115,3 +119,55 @@ def test_query_watch_reference_empty(mock_supabase):
     assert result["n_180"] == 0 and result["n_365"] == 0
     assert result["med_180"] is None and result["med_365"] is None
     assert result["last_deal_date"] is None
+
+
+def test_enqueue_message_inserts_kind_and_body(mock_supabase):
+    enqueue_message(mock_supabase, kind="summary", text="hi")
+
+    mock_supabase.table.assert_called_with("outbox")
+    mock_supabase.table.return_value.insert.assert_called_once_with({"kind": "summary", "body": "hi"})
+
+
+def test_fetch_pending_orders_by_created_then_id(mock_supabase):
+    # 순서가 어긋나면 요약이 급매보다 먼저 오거나 어제 메시지가 오늘 것 뒤에 온다.
+    select = mock_supabase.table.return_value.select
+    pending = select.return_value.is_.return_value
+    pending.order.return_value.order.return_value.execute.return_value.data = None
+
+    assert fetch_pending_messages(mock_supabase) == []
+    select.assert_called_once_with("id,kind,body")
+    select.return_value.is_.assert_called_once_with("sent_at", "null")
+    pending.order.assert_called_once_with("created_at")
+    pending.order.return_value.order.assert_called_once_with("id")
+
+
+def test_mark_message_sent_sets_sent_at_on_that_id(mock_supabase):
+    mark_message_sent(mock_supabase, 7)
+
+    update = mock_supabase.table.return_value.update
+    (payload,), _ = update.call_args
+    assert list(payload) == ["sent_at"]
+    assert datetime.fromisoformat(payload["sent_at"]).tzinfo is not None
+    update.return_value.eq.assert_called_once_with("id", 7)
+
+
+def test_record_send_error_keeps_first_500_chars(mock_supabase):
+    record_send_error(mock_supabase, 7, "x" * 900)
+
+    update = mock_supabase.table.return_value.update
+    update.assert_called_once_with({"last_error": "x" * 500})
+    update.return_value.eq.assert_called_once_with("id", 7)
+
+
+def test_has_summary_since_filters_kind_and_time(mock_supabase):
+    since = datetime(2026, 12, 29, 20, 0, tzinfo=timezone.utc)
+    q = mock_supabase.table.return_value.select.return_value.eq
+    rows = q.return_value.gte.return_value.limit.return_value.execute.return_value
+
+    rows.data = [{"id": 1}]
+    assert has_summary_since(mock_supabase, since) is True
+    rows.data = []
+    assert has_summary_since(mock_supabase, since) is False
+
+    q.assert_called_with("kind", "summary")
+    q.return_value.gte.assert_called_with("created_at", since.isoformat())

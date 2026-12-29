@@ -1,6 +1,7 @@
 """Supabase Postgres 클라이언트 래퍼."""
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Optional
 
 from supabase import Client, create_client
@@ -88,6 +89,33 @@ def mark_alert_sent(client: Client, *, rule_id: str, dedup_key: str, alert_type:
         "dedup_key": dedup_key,
         "alert_type": alert_type,
     }).execute()
+
+
+def enqueue_message(client: Client, *, kind: str, text: str) -> None:
+    """텔레그램 메시지 한 통을 outbox 대기열에 넣는다. 발송은 send.yml(09:00)이 한다."""
+    client.table("outbox").insert({"kind": kind, "body": text}).execute()
+
+
+def fetch_pending_messages(client: Client) -> list[dict]:
+    """미발송 outbox 행을 만든 순서대로 [{id, kind, body}, ...]."""
+    resp = (client.table("outbox").select("id,kind,body").is_("sent_at", "null")
+            .order("created_at").order("id").execute())
+    return resp.data or []
+
+
+def mark_message_sent(client: Client, message_id: int) -> None:
+    client.table("outbox").update({"sent_at": datetime.now(timezone.utc).isoformat()}).eq("id", message_id).execute()
+
+
+def record_send_error(client: Client, message_id: int, error: str) -> None:
+    client.table("outbox").update({"last_error": error[:500]}).eq("id", message_id).execute()
+
+
+def has_summary_since(client: Client, since: datetime) -> bool:
+    """since 이후 만든 일일 요약이 대기열에 있는가(보냈든 안 보냈든) — 그날 수집이 돌았다는 표시."""
+    resp = (client.table("outbox").select("id").eq("kind", "summary")
+            .gte("created_at", since.isoformat()).limit(1).execute())
+    return bool(resp.data)
 
 
 def query_median_sale_price(client: Client, *, apt_seq: str, size_label: str, days: int) -> tuple[Optional[int], int]:
