@@ -5,7 +5,8 @@
 ## 인프라
 
 - **GitHub Actions** (private repo) — Supabase pg_cron이 정시에 디스패치한다(`sql/012_cron_jobs.sql`). 화~토 05:30 KST에 `monitor.yml`이 수집해 알림을 `outbox` 대기열에 쌓고, 매일 09:00 KST에 `send.yml`이 텔레그램으로 보낸다. 국토부가 영업일 신고분을 다음날 04시대에 공개해 일·월 새벽에는 받을 게 없다. 주말 신고분은 화요일 실행이 함께 받는다. GitHub schedule은 3~17시간 밀려 자동 실행에 쓰지 않고, 감시(`healthcheck.yml`)만 일부러 schedule로 돈다(pg_cron과 고장 경로 분리).
-- **디스패치 토큰** — GitHub fine-grained PAT(이 repo만, Actions 읽기·쓰기)를 Supabase Vault `github_dispatch_token`에 둔다. 만료되면 수집·발송이 함께 멈추고 healthcheck가 최대 하루 반 뒤 알린다. 갱신은 새 토큰을 Vault의 같은 이름 secret에 덮어쓴다.
+- **디스패치 토큰** — GitHub fine-grained PAT(이 repo만, Actions 읽기·쓰기)를 Supabase Vault `github_dispatch_token`에 둔다. 만료되면 수집·발송이 함께 멈추고 healthcheck가 최대 하루 반 뒤 알린다. 갱신은 새 토큰을 Vault의 같은 이름 secret에 덮어쓴다. 지금 토큰은 만료 없이 등록했다(2026-12-30).
+- **GitHub API 버전** — `dispatch_workflow`가 고정한 `X-GitHub-Api-Version: 2022-11-28`은 2028-03-10 종료(응답 `sunset` 헤더). 그 전에 `sql/011`의 버전을 올려 다시 적용한다 — 새 버전은 성공 응답이 204가 아니라 200이다.
 - **Supabase** (PostgreSQL, 무료 500MB)
 - **Metabase Cloud** (대시보드, 무료)
 - **Telegram Bot** (알림)
