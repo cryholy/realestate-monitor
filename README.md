@@ -4,7 +4,8 @@
 
 ## 인프라
 
-- **GitHub Actions** (cron 화~토 1일 1회, 실행 목표 18:00 KST, private repo) — 영업일 신고분이 다음날 새벽에 공개돼 일·월에는 새 거래가 거의 없다. 주말 신고분은 화요일 실행이 함께 받는다.
+- **GitHub Actions** (private repo) — Supabase pg_cron이 정시에 디스패치한다(`sql/012_cron_jobs.sql`). 화~토 05:30 KST에 `monitor.yml`이 수집해 알림을 `outbox` 대기열에 쌓고, 매일 09:00 KST에 `send.yml`이 텔레그램으로 보낸다. 국토부가 영업일 신고분을 다음날 04시대에 공개해 일·월 새벽에는 받을 게 없다. 주말 신고분은 화요일 실행이 함께 받는다. GitHub schedule은 3~17시간 밀려 자동 실행에 쓰지 않고, 감시(`healthcheck.yml`)만 일부러 schedule로 돈다(pg_cron과 고장 경로 분리).
+- **디스패치 토큰** — GitHub fine-grained PAT(이 repo만, Actions 읽기·쓰기)를 Supabase Vault `github_dispatch_token`에 둔다. 만료되면 수집·발송이 함께 멈추고 healthcheck가 최대 하루 반 뒤 알린다. 갱신은 새 토큰을 Vault의 같은 이름 secret에 덮어쓴다.
 - **Supabase** (PostgreSQL, 무료 500MB)
 - **Metabase Cloud** (대시보드, 무료)
 - **Telegram Bot** (알림)
@@ -107,7 +108,7 @@ gh workflow run monitor.yml -f dry_run=true
 gh run watch
 ```
 
-로그·DB 검증 후 `dry_run=false`로 정식 가동.
+로그·DB 검증 후 `dry_run=false`로 정식 가동. 실제 실행은 수집 뒤 `gh workflow run send.yml`로 대기열을 바로 보낸다(안 하면 다음 09:00에 나간다).
 
 ### 10. Metabase 가동
 
@@ -140,6 +141,6 @@ python3.11 -m pytest tests/ -v
 - `lib/` — 모듈 (api, matcher, db, triggers, notifier)
 - `sql/` — 스키마·view·MV·RPC
 - `scripts/` — 백필·seed
-- `.github/workflows/` — cron
+- `.github/workflows/` — monitor(수집)·send(발송)·healthcheck(감시)·recollect(주간 재수집)·backfill
 - `tests/` — 단위 테스트
 - `docs/` — 설계·plan 문서

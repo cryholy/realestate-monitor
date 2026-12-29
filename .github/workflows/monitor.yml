@@ -1,36 +1,33 @@
 name: realestate_monitor cron
 
+# 자동 실행은 Supabase pg_cron이 화~토 05:30 KST에 디스패치한다(sql/012) — GitHub schedule은 3~17시간 밀려
+# 국토부 공개(04시대) 직후에 받을 수 없다. 알림은 outbox에 쌓이고 send.yml이 09:00 KST에 보낸다.
+# 화~토만 도는 이유: 영업일 신고분이 다음날 새벽(KST)에 공개돼 일·월 새벽엔 받을 게 없다
+# (2026-06~11 매매 신규의 1.8%). 주말 신고분은 화요일 실행이 함께 받는다(수집 창 2개월 안에서).
+# 요일·시각을 바꾸면 sql/012와 scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS를 함께 맞춘다(테스트가 대조).
+# healthcheck는 run 제목의 (cron)으로 자동 실행만 골라 감시한다.
+run-name: monitor (${{ inputs.trigger }})
+
 on:
-  schedule:
-    # 04:23 UTC = 13:23 KST. 목표 실행 시각은 여전히 18:00 KST이며, 이 값은 역산치다.
-    # GitHub schedule은 예정 시각에 큐잉만 되고 실제 실행은 지연된다. 2026-08-30~09-28
-    # 30회 관측: 지연 중앙값 277분(4h37m), 범위 191~487분, 표준편차 66분. 정각(`0 9`)은
-    # cron이 몰리는 최악 슬롯이라 분(23)도 정각을 피했다.  04:23 + 4h37m ≈ 18:00 KST.
-    #
-    # ponytail: 지연이 '고정 오프셋'인지 '특정 UTC 시간대로 수렴'인지는 예정 시각이 30일
-    # 내내 상수였던 과거 데이터로는 원리적으로 구분 불가하다(두 계열이 상수 평행이동 관계).
-    # 후자면 이 변경은 무효과이고, 그때는 schedule 의존을 버리고 외부 트리거로 올려야 한다.
-    # 최소 2주 재측정 전에는 되돌리지 말 것 — 450723f가 1일 관측으로 되돌린 전례가 있다.
-    #
-    # 화~토만 돈다 — 영업일 신고분이 다음날 새벽(KST)에 공개돼 일·월 실행은 받을 게 없다
-    # (2026-06~11 매매 신규의 1.8%). 주말 신고분은 화요일 실행이 함께 받는다(수집 창 2개월 안에서).
-    # 요일을 바꾸면 scripts/healthcheck.py의 MONITOR_OFF_WEEKDAYS와 경보 문구("화~토")도 맞춘다.
-    # 시각을 UTC 늦은 쪽으로 옮기면 run이 다음 UTC 날로 넘어가 healthcheck 요일 기준이 오탐을 낸다.
-    - cron: "23 4 * * 2-6"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "dry-run mode (no alerts)"
         type: boolean
         default: false
+      trigger:
+        description: "cron = pg_cron 자동 실행, manual = 수동 실행"
+        type: choice
+        options: [manual, cron]
+        default: manual
 
 permissions:
   contents: read
 
-# 수동 실행·지연된 schedule·백필이 겹치면 같은 거래를 둘 다 신규로 보고 급매를 두 번 보낸다.
+# 수동 실행·자동 실행·백필이 겹치면 같은 거래를 둘 다 신규로 보고 급매를 두 번 보낸다.
 concurrency:
   group: rem-db
-  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — schedule이 취소되면 healthcheck가 경보한다.
+  # 기본(single)은 대기 run을 하나만 남기고 새 run이 기존 대기 run을 취소한다 — 자동 run이 취소되면 healthcheck가 경보한다.
   queue: max
 
 jobs:
@@ -59,8 +56,6 @@ jobs:
       - name: Run collector
         env:
           MOLIT_SERVICE_KEY: ${{ secrets.MOLIT_SERVICE_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
